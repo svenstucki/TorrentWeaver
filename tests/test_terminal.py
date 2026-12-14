@@ -1,0 +1,255 @@
+"""What people see: `tw run` and `tw add -i` in a pseudo terminal."""
+
+import fcntl
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import termios
+import time
+import unittest
+
+from torrentweaver.cli import cells, fit, report, sources_in
+from torrentweaver.db import Database
+from torrentweaver.engine import STATE_DIR
+from torrentweaver.metainfo import Metainfo
+
+from . import test_recovery
+from .swarm import KiB, noise
+
+
+class Terminal:
+    """A program on a terminal that understands what we print, and no more."""
+
+    def __init__(self, args, cwd, rows=24, columns=80):
+        self.lines, self.y, self.x = [""], 0, 0
+        self.columns = columns
+        self.code = None
+        self.pid, self.fd = pty.fork()
+        if not self.pid:
+            os.chdir(cwd)
+            os.environ["TERM"] = "xterm"
+            time.sleep(0.3)     # until the window has its size
+            os.execv(str(test_recovery.PROJECT / "tw"), ["tw", *map(str, args)])
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+    def feed(self, text):
+        for m in re.finditer(r"\x1b\[[\d;?]*([A-Za-z])|\r|\n|\x08|\x07|[^\x1b\r\n\x08\x07]+", text):
+            s = m.group()
+            if s == "\r":
+                self.x = 0
+            elif s == "\n":
+                self.y += 1
+                if self.y == len(self.lines):
+                    self.lines.append("")
+            elif s == "\x08":
+                self.x = max(0, self.x - 1)
+            elif m.group(1) == "A":
+                self.y = max(0, self.y - int(s[2:-1] or 1))
+            elif m.group(1) == "J":
+                self.lines[self.y] = self.lines[self.y][:self.x]
+                del self.lines[self.y + 1:]
+            elif m.group(1) or s == "\x07":
+                pass    # colours and the like, from the line editor
+            else:
+                old = self.lines[self.y].ljust(self.x)
+                self.lines[self.y] = old[:self.x] + s + old[self.x + len(s):]
+                self.x += len(s)
+
+    def read(self, seconds, until=None):
+        """Follow the output for a time, or until a text is on the screen, or the end."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and self.code is None and not (until and until in self.text):
+            if select.select([self.fd], [], [], 0.1)[0]:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError:
+                    data = b""
+                if data:
+                    self.feed(data.decode("utf-8", "replace"))
+                else:
+                    self.code = os.waitstatus_to_exitcode(os.waitpid(self.pid, 0)[1])
+        return self.text
+
+    @property
+    def text(self):
+        return "\n".join(self.lines)
+
+    def type(self, text):
+        data = text.encode()
+        while data:
+            data = data[os.write(self.fd, data[:200]):]
+            self.read(0.01)
+
+    def close(self):
+        if self.code is None:
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+        os.close(self.fd)
+
+
+class OnATerminal(test_recovery.CommandLine):
+    test_whole_story = test_ctrl_c = None
+
+    def terminal(self, *args, **kw):
+        t = Terminal(args, self.tmp, **kw)
+        self.addCleanup(t.close)
+        return t
+
+    def swarm(self):
+        self.tracker = test_recovery.Tracker()
+        self.addCleanup(self.tracker.close)
+        self.movie = noise(3_000_000, 1)
+        self.make("one", {"Film/info.txt": b"i" * 500, "Film/film.mkv": self.movie}, 128 * KiB,
+                  {"Film/film.mkv": [(1_500_000, 3_000_000)]})
+        self.make("two", {"X/x264-film.mkv": self.movie, "X/y.bin": noise(40_000, 3)}, 32 * KiB,
+                  {"X/x264-film.mkv": [(0, 1_200_000)]})
+        self.tw("add", "dl", "one.torrent", "--tracker", self.tracker.url)
+
+    def make(self, name, files, piece_size, lacking=None):
+        data, content = self.torrent(files, piece_size)
+        (self.tmp / f"{name}.torrent").write_bytes(data)
+        s, _ = self.seed(data, content, lacking)
+        self.tracker.peers[Metainfo.from_torrent(data).v1_hash] = [s.listen_port()]
+
+    def check_display(self, text, files):
+        """One status block, messages above it, nothing left over from earlier ones."""
+        lines = text.rstrip("\n").split("\n")
+        self.assertEqual(sum(files in x for x in lines), 1, text)
+        self.assertEqual(sum(x.lstrip().startswith("pieces") for x in lines), 1, text)
+        block = next(i for i, x in enumerate(lines) if files in x)
+        for x in lines[:block]:
+            self.assertRegex(x, r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ", text)
+        for x in lines[block:]:
+            self.assertLessEqual(sum(map(cells, x)), 79, text)
+
+    def test_run_until_stopped(self):
+        self.swarm()
+        self.tw("add", "-c", "dl", "two.torrent", "--tracker", self.tracker.url)
+        t = self.terminal("run", "dl", "--max-down", 200, *self.LOCAL_ARGS)
+        t.read(30, until="finished Film/info.txt")
+        t.read(3)
+        self.check_display(t.text, "1/2 files")
+        for message in ("added Film (target)", "added X (contributor)", "finished Film/info.txt"):
+            self.assertEqual(t.text.count(message), 1, t.text)
+        t.type("\x03")
+        t.read(20)
+        self.assertEqual(t.code, 3, t.text)
+        self.check_display(t.text, "1/2 files")
+        self.assertNotIn("^C", t.text)
+        self.assertRegex(t.text, r"\nstopped at \d+\.\d% of 2\.9 MiB, 1/2 files")
+        self.assertRegex(t.text, r"\nreceived \d.* and sent \d.* in \d+ s\n")
+        self.assertIn("tw status -f dl", t.text)
+
+        # and to the end; a small window still works
+        t = self.terminal("run", "dl", *self.LOCAL_ARGS, rows=4, columns=50)
+        t.read(30)
+        self.assertEqual(t.code, 0, t.text)
+        self.assertIn("complete: 100% of 2.9 MiB, 2/2 files", t.text)
+        self.assertIn("The files are in dl", t.text)
+
+    def test_add_lines_while_running(self):
+        self.swarm()
+        run = subprocess.Popen([str(test_recovery.PROJECT / "tw"), "run", "dl", *self.LOCAL_ARGS], cwd=self.tmp,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(run.wait)
+        self.addCleanup(run.kill)
+        db = None
+
+        def states():
+            return {r["label"]: (r["state"], r["role"]) for r in db.rows("SELECT * FROM torrents")}
+
+        def wait(label):
+            deadline = time.monotonic() + 10
+            while states().get(label, ("",))[0] != "active" and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(states().get(label), ("active", "contributor"))
+
+        db = Database(self.tmp / "dl" / STATE_DIR / "state.db")
+        self.addCleanup(db.close)
+        deadline = time.monotonic() + 10
+        while not (db.get("live") or {}).get("running") and time.monotonic() < deadline:
+            time.sleep(0.1)
+
+        t = self.terminal("add", "-i", "dl", "--tracker", self.tracker.url)
+        t.read(10, until="helper> ")
+        # it is taken up while the prompt waits for the next line
+        long = "magnet:?xt=urn:btih:{}&dn={}" + "".join(f"&tr=udp://tracker{i}.invalid:80/announce" for i in range(60))
+        self.assertGreater(len(long), 2000)
+        t.type(long.format("1" * 40, "first") + "\r")
+        self.assertIn("added as contributor: first", t.read(5, until=": first"))
+        self.assertNotIn("starts with", t.text)
+        wait("first")
+        # several at once, among them one that doesn't exist and one there already
+        t.type("".join(x + "\r" for x in (
+            long.format("2" * 40, "second"), "", "no such.torrent", long.format("3" * 40, "third"),
+            long.format("1" * 40, "first"), str(self.tmp / "two.torrent"))))
+        t.read(10, until="contributor: X")
+        self.assertIn("already there: first", t.text)
+        self.assertIn("No such file", t.text)
+        for label in ("second", "third", "X"):
+            self.assertIn(f"added as contributor: {label}", t.text)
+            wait(label)
+        link = db.rows("SELECT magnet FROM torrents WHERE label='third'")[0][0]
+        self.assertEqual(link, long.format("3" * 40, "third"))
+        t.type("\x04")
+        t.read(5)
+        self.assertEqual(t.code, 0)
+        self.assertEqual(run.wait(30), 0)       # with the help of X, the film is complete
+        self.assertEqual((self.tmp / "dl/Film/film.mkv").read_bytes(), self.movie)
+
+    def test_add_lines_from_a_pipe(self):
+        data, _ = self.torrent({"A/a": noise(1000, 1), "A/b": b"x"}, 16 * KiB)
+        (self.tmp / "my file.torrent").write_bytes(data)
+
+        def add(text):
+            r = subprocess.run([str(test_recovery.PROJECT / "tw"), "add", "-i", "dl"], cwd=self.tmp, input=text,
+                               capture_output=True, text=True, timeout=30)
+            return r.returncode, r.stdout + r.stderr
+        code, out = add("my file.torrent\n")
+        self.assertEqual(code, 1)
+        self.assertIn("not a TorrentWeaver download", out)      # helpers of what?
+        self.tw("add", "dl", f"magnet:?xt=urn:btih:{'1' * 40}&dn=wanted")
+        self.assertEqual(add("my file.torrent"), (0, "added as contributor: A  (starts with: tw run dl)\n"))
+        code, out = add(f"nonsense\nmagnet:?xt=urn:btih:{'2' * 40}\n")
+        self.assertEqual(code, 1)
+        self.assertIn("NOT added: nonsense", out)
+        self.assertIn(f"added as contributor: magnet {'2' * 40}", out)
+
+
+class Pieces(unittest.TestCase):
+    def test_sources_in(self):
+        a, b = "magnet:?xt=urn:btih:a&dn=x+y", "magnet:?xt=urn:btih:b&tr=http://t/a"
+        home = os.path.expanduser("~")
+        for line, expected in (
+                ("", []), ("  \t", []), (a, [a]), (f" {a}\r", [a]), (f"{a} {b}", [a, b]),
+                (f"'{a}' \"{b}\"", [a, b]), (f"{a}  /x/y.torrent", [a, "/x/y.torrent"]),
+                (f"/x/y.torrent {a}", ["/x/y.torrent", a]),
+                (r"/x/a\ b.torrent '/x/c d.torrent'", ["/x/a b.torrent", "/x/c d.torrent"]),
+                ("~/x.torrent", [home + "/x.torrent"]), ("it's.torrent", ["it's.torrent"])):
+            self.assertEqual(sources_in(line), expected, line)
+
+    def test_fit(self):
+        self.assertEqual(fit("abcdef", 6), "abcdef")
+        self.assertEqual(fit("abcdef", 5), "abcd…")
+        self.assertEqual(fit("日本語字幕", 10), "日本語字幕")
+        self.assertEqual(fit("日本語字幕", 8), "日本語…")
+        self.assertEqual(fit("a\x1b[2Jb\nc", 20), "a?[2Jb c")
+        for n in range(1, 12):
+            self.assertLessEqual(sum(map(cells, fit("e\u0301日x本e\u0301語", n))), n)
+
+    def test_report_without_a_file_list(self):
+        t = {"name": "m", "role": "target", "pieces": 0, "have": 0, "stalled": False, "error": "",
+             "downloaded": 0, "uploaded": 0}
+        snap = {"wanted": 0, "verified": 0, "files": 0, "files_done": 0, "unsourced": 0, "torrents": [t]}
+        text = "\n".join(report(snap, False, "my dl", 90061))
+        self.assertIn("stopped; no file list yet", text)
+        self.assertIn("in 1 d 1 h 1 min", text)
+        self.assertIn("'my dl'", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

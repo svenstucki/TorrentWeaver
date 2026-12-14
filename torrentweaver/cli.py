@@ -5,10 +5,13 @@ import ipaddress
 import json
 import logging
 import os
+import re
+import shlex
 import shutil
 import signal
 import sys
 import time
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -65,49 +68,118 @@ def state_db(root, create=False):
 # -- commands ---------------------------------------------------------------
 
 
+def read_source(source):
+    """A .torrent file or magnet link, as (label, what the database stores)."""
+    if source.startswith("magnet:"):
+        d = _native.parse_magnet(source)
+        v1, v2 = d["info_hash_v1"], d["info_hash_v2"]
+        label = d["name"].decode("utf-8", "replace") or f"magnet {(v1 or v2).hex()}"
+        return label, dict(magnet=source, v1=v1, v2=v2)
+    data = Path(source).read_bytes()
+    m = Metainfo.from_torrent(data)
+    return m.name, dict(torrent=data, v1=m.v1_hash, v2=m.v2_hash)
+
+
+def add_entry(db, role, label, kw, trackers):
+    if db.add_torrent(role, label, trackers=trackers, **kw) is None:
+        return f"already there: {printable(label)}"
+    return f"added as {role}: {printable(label)}"
+
+
 def cmd_add(args):
+    if not args.sources and not args.interactive:
+        raise SystemExit("name at least one torrent, or use -i to paste them one by one")
     entries = []
     for source in args.sources:
         try:
-            if source.startswith("magnet:"):
-                d = _native.parse_magnet(source)
-                label = d["name"].decode("utf-8", "replace") or source
-                entries.append((label, dict(magnet=source, v1=d["info_hash_v1"], v2=d["info_hash_v2"])))
-            else:
-                data = Path(source).read_bytes()
-                m = Metainfo.from_torrent(data)
-                entries.append((m.name, dict(torrent=data, v1=m.v1_hash, v2=m.v2_hash)))
+            entries.append(read_source(source))
         except (OSError, ValueError) as e:
             raise SystemExit(f"{source}: {e}")
-    db = state_db(args.dir, create=True)
-    role = "contributor" if args.contributor else "target"
+    # helpers alone make no download, so -i needs one that exists
+    db = state_db(args.dir, create=not args.interactive)
+    role = "contributor" if args.contributor or args.interactive else "target"
     for label, kw in entries:
-        if db.add_torrent(role, label, trackers=args.tracker, **kw) is None:
-            print(f"already there: {label}")
-        else:
-            print(f"added as {role}: {label}")
+        print(add_entry(db, role, label, kw, args.tracker))
     db.close()
+    return add_lines(args) if args.interactive else 0
+
+
+def sources_in(line):
+    """The file paths and magnet links in a pasted line."""
+    line = line.strip()
+    if not line:
+        return []
+    if line.startswith("magnet:"):
+        first, *rest = re.split(r"\s+(?=magnet:|[/~'\"])", line, maxsplit=1)
+        return [first] + sources_in("".join(rest))
+    if os.path.exists(os.path.expanduser(line)):
+        return [os.path.expanduser(line)]       # copied from somewhere, spaces and all
+    try:
+        # files dropped on the terminal arrive quoted, several to a line
+        return [x if x.startswith("magnet:") else os.path.expanduser(x) for x in shlex.split(line)]
+    except ValueError:
+        return [line]
+
+
+def add_lines(args):
+    """Add helpers as they are typed or pasted, each before the next is read."""
+    asking = sys.stdin.isatty() and sys.stdout.isatty()
+    if asking:
+        try:
+            import readline     # noqa: F401  input() uses it; without it, terminals cut lines at 1024 characters
+        except ImportError:
+            pass
+        print("Paste .torrent paths or magnet links of helper torrents, one or more at a time.\n"
+              "Each is added at once. Ctrl-D ends this; the download carries on.")
+    failed = 0
+    try:
+        while True:
+            try:
+                line = input("helper> " if asking else "")
+            except UnicodeDecodeError as e:
+                print(f"unreadable input: {e}")
+                failed += 1
+                continue
+            for source in sources_in(line):
+                try:
+                    label, kw = read_source(source)
+                except (OSError, ValueError) as e:
+                    reason = getattr(e, "strerror", None) or e
+                    print(f"NOT added: {printable(source)[:200]}: {reason}", flush=True)
+                    failed += 1
+                    continue
+                db = state_db(args.dir)
+                text = add_entry(db, "contributor", label, kw, args.tracker)
+                if not is_running(db.get("live")):
+                    text += f"  (starts with: tw run {shlex.quote(args.dir)})"
+                db.close()
+                print(text, flush=True)
+    except (EOFError, KeyboardInterrupt):
+        if asking:
+            print()
+    return 1 if failed and not asking else 0
 
 
 def cmd_run(args):
     from .engine import Engine
     db = state_db(args.dir)
-    empty = not db.rows("SELECT 1 FROM torrents")
+    wanted = db.rows("SELECT 1 FROM torrents WHERE role = 'target'")
     db.close()
-    if empty:
-        raise SystemExit("nothing to download; add a torrent first")
+    if not wanted:
+        raise SystemExit("nothing to download; add a torrent first, without -c")
 
     try:
-        speeds = load_settings(args.settings)
+        ours = load_settings(args.settings)
     except SettingsError as e:
         raise SystemExit(str(e))
     if args.max_up is not None:
-        speeds["max_upload_speed"] = args.max_up
+        ours["max_upload_speed"] = args.max_up
     if args.max_down is not None:
-        speeds["max_download_speed"] = args.max_down
+        ours["max_download_speed"] = args.max_down
 
-    settings = {"upload_rate_limit": rate_limit(speeds["max_upload_speed"]),
-                "download_rate_limit": rate_limit(speeds["max_download_speed"])}
+    settings = {"upload_rate_limit": rate_limit(ours["max_upload_speed"]),
+                "download_rate_limit": rate_limit(ours["max_download_speed"]),
+                "rate_limit_ip_overhead": ours["rate_limit_ip_overhead"]}
     if args.port:
         settings["listen_interfaces"] = f"0.0.0.0:{args.port},[::]:{args.port}"
     if args.no_dht:
@@ -121,13 +193,14 @@ def cmd_run(args):
         settings[name] = value
 
     live = sys.stdout.isatty() and not args.verbose
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
-                        format="%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-    if any(speeds.values()):
-        up, down = (f"{speeds[k]} KiB/s" if speeds[k] else "unlimited"
-                    for k in ("max_upload_speed", "max_download_speed"))
-        logging.info("speed limits: upload %s, download %s", up, down)
     screen = Screen(live)
+    logging.basicConfig(level=logging.INFO, handlers=[LogAroundScreen(screen)],
+                        format="%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    speeds = ours["max_upload_speed"], ours["max_download_speed"]
+    if any(speeds):
+        logging.info("speed limits: upload %s, download %s%s",
+                     *(f"{x} KiB/s" if x else "unlimited" for x in speeds),
+                     "" if settings["rate_limit_ip_overhead"] else ", without protocol overhead")
     stopping = []
 
     def stop(signum, frame):
@@ -146,9 +219,11 @@ def cmd_run(args):
             print(f"rechecked; {engine.recheck_all()} damaged pieces", file=sys.stderr)
         done = engine.run(stop=lambda: bool(stopping), seed=args.seed, on_status=screen.show)
     finally:
-        screen.clear()
+        # (can take a few seconds)
+        screen.replace(["saving..."])
         engine.close()
-    print("complete" if done else "stopped; run the same command to continue")
+        screen.replace([])
+    print("\n".join(report(engine.last_snapshot, done, args.dir, time.time() - engine.started)))
     return 0 if done else 3
 
 
@@ -157,31 +232,87 @@ class Screen:
 
     def __init__(self, live):
         self.live = live
-        self.lines = 0
+        self.block = []
+        self.drawn = 0      # lines on the screen, above the cursor
         self.last = (None, 0)
 
     def clear(self):
-        if self.lines:
-            sys.stdout.write(f"\x1b[{self.lines}A\x1b[J")
+        if self.drawn:
+            # from the line's start: a Ctrl-C leaves "^C" there
+            sys.stdout.write(f"\r\x1b[{self.drawn}A\x1b[J")
             sys.stdout.flush()
-            self.lines = 0
+            self.drawn = 0
+
+    def draw(self):
+        if not self.live or not self.block:
+            return
+        columns, rows = shutil.get_terminal_size()
+        lines = self.block
+        if len(lines) >= rows:
+            # what scrolls off the top could not be redrawn
+            keep = max(rows - 2, 1)
+            lines = lines[:keep] + [f"  ... and {len(lines) - keep} more"]
+        sys.stdout.write("".join(fit(x, columns - 1) + "\n" for x in lines))
+        sys.stdout.flush()
+        self.drawn = len(lines)
+
+    def replace(self, lines):
+        self.clear()
+        self.block = lines
+        self.draw()
 
     def show(self, snap):
-        if not self.live:
-            now = time.monotonic()
-            if snap["verified"] != self.last[0] and now - self.last[1] > 30:
-                self.last = (snap["verified"], now)
-                print(summary(snap), flush=True)
+        if self.live:
+            self.replace(list(render(snap)))
             return
-        width = shutil.get_terminal_size().columns
-        lines = [x[:width - 1] for x in render(snap)]
-        self.clear()
-        sys.stdout.write("\n".join(lines) + "\n")
-        sys.stdout.flush()
-        self.lines = len(lines)
+        now = time.monotonic()
+        if snap["verified"] != self.last[0] and now - self.last[1] > 30:
+            self.last = (snap["verified"], now)
+            print(summary(snap), flush=True)
+
+
+class LogAroundScreen(logging.StreamHandler):
+    """Puts messages above the status block instead of into it."""
+
+    def __init__(self, screen):
+        super().__init__(sys.stderr)
+        self.screen = screen
+
+    def emit(self, record):
+        self.screen.clear()
+        super().emit(record)
+        self.screen.draw()
+
+
+def printable(text):
+    """Names come from strangers, and could hold terminal commands."""
+    return "".join(c if c.isprintable() else " " if c.isspace() else "?" for c in text)
+
+
+def cells(c):
+    """How many columns of a terminal a character takes."""
+    if unicodedata.category(c) in ("Mn", "Me"):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def fit(text, width):
+    """Cut a line to the width of the terminal, so that it stays one line."""
+    text = printable(text)
+    if sum(map(cells, text)) <= width:
+        return text
+    out, used = "", 1
+    for c in text:
+        used += cells(c)
+        if used > width:
+            break
+        out += c
+    return out + "…"
 
 
 def summary(snap):
+    if not snap["files"]:
+        return "no file list yet"
     left = snap["wanted"] - snap["verified"]
     text = (f"{percent(snap['verified'], snap['wanted'])} of {size(snap['wanted'])}, "
             f"{snap['files_done']}/{snap['files']} files")
@@ -190,17 +321,52 @@ def summary(snap):
     return text
 
 
+def row(t, *columns):
+    """One torrent. The name comes last, where it can be cut to fit."""
+    note = "" if t["pieces"] else "[waiting for metadata] "
+    if t["stalled"]:
+        note += "[stalled] "
+    if t["error"]:
+        note += f"[error: {t['error']}] "
+    done = percent(t["have"], t["pieces"]) if t["pieces"] else "-"
+    role = "target" if t["role"] == "target" else "helper"
+    return "  ".join([f"{done:>6}", *columns, role, note + t["name"]])
+
+
 def render(snap):
     yield summary(snap)
+    yield f"{'pieces':>6}  {'download':>12}  {'upload':>12}  peers  seeds  role    torrent"
     for t in snap["torrents"]:
-        state = "waiting for metadata" if not t["pieces"] else \
-            f"{percent(t['have'], t['pieces']):>6} of its pieces"
-        extra = " stalled" if t["stalled"] else ""
-        if t["error"]:
-            extra += f" error: {t['error']}"
-        yield (f"  {t['name'][:38]:38} {t['version']:6} {t['role'][:6]:6} {state}  "
-               f"{t['peers']} peers ({t['seeds']} seeds)  "
-               f"↓{size(t['down'])}/s ↑{size(t['up'])}/s{extra}")
+        yield row(t, f"{size(t['down']) + '/s':>12}", f"{size(t['up']) + '/s':>12}",
+                  f"{t['peers']:>5}", f"{t['seeds']:>5}")
+
+
+def duration(seconds):
+    minutes = int(seconds) // 60
+    if minutes < 1:
+        return f"{int(seconds)} s"
+    days, hours, minutes = minutes // 1440, minutes // 60 % 24, minutes % 60
+    return (f"{days} d " if days else "") + (f"{hours} h " if days or hours else "") + f"{minutes} min"
+
+
+def report(snap, done, root, seconds):
+    """What to say when a run ends."""
+    yield ("complete: " if done else "stopped at " if snap["files"] else "stopped; ") + summary(snap)
+    yield (f"received {size(sum(t['downloaded'] for t in snap['torrents']))} and "
+           f"sent {size(sum(t['uploaded'] for t in snap['torrents']))} in {duration(seconds)}")
+    yield ""
+    yield f"{'pieces':>6}  {'received':>10}  {'sent':>10}  role    torrent"
+    for t in snap["torrents"]:
+        yield printable(row(t, f"{size(t['downloaded']):>10}", f"{size(t['uploaded']):>10}"))
+    yield ""
+    if done:
+        yield f"The files are in {root}"
+    else:
+        yield "Run the same command to continue. To see each file: tw status -f " + shlex.quote(str(root))
+
+
+def is_running(snap):
+    return bool(snap and snap["running"] and time.time() - snap["time"] < 30)
 
 
 def cmd_status(args):
@@ -213,10 +379,10 @@ def cmd_status(args):
                           "other": [dict(r) for r in waiting]}, indent=2))
         return
     if snap:
-        running = snap["running"] and time.time() - snap["time"] < 30
-        age = "" if running else f" (not running; last seen {time.ctime(snap['time'])})"
+        age = "" if is_running(snap) else f" (not running; last seen {time.ctime(snap['time'])})"
         for i, line in enumerate(render(snap)):
-            print(line + (age if i == 0 else ""))
+            line += age if i == 0 else ""
+            print(fit(line, shutil.get_terminal_size().columns) if sys.stdout.isatty() else printable(line))
     for r in waiting:
         print(f"  {r['label'][:60]}: {r['state']} {r['message']}")
     if args.files:
@@ -332,7 +498,7 @@ def cmd_clean(args):
     unfinished = [f for f in describe_files(db) if not f["final"]]
     live = db.get("live")
     db.close()
-    if live and live["running"] and time.time() - live["time"] < 30:
+    if is_running(live):
         raise SystemExit("still running; stop it first")
     if unfinished and not args.force:
         raise SystemExit(f"{len(unfinished)} files are incomplete; --force deletes their data anyway")
@@ -354,9 +520,11 @@ def main(argv=None):
 
     c = command("add", cmd_add, "add torrents to a download (also while it runs)")
     c.add_argument("dir", help="download directory; created if needed")
-    c.add_argument("sources", nargs="+", metavar="TORRENT", help=".torrent file or magnet link")
+    c.add_argument("sources", nargs="*", metavar="TORRENT", help=".torrent file or magnet link")
     c.add_argument("-c", "--contributor", action="store_true",
                    help="only use these torrents to help complete files of the others")
+    c.add_argument("-i", "--interactive", action="store_true",
+                   help="paste contributors one after the other; each is added at once")
     c.add_argument("--tracker", action="append", default=[], metavar="URL", help="extra tracker")
 
     c = command("run", cmd_run, "download until every wanted file is complete; resumes by itself")

@@ -12,6 +12,8 @@ from pathlib import Path
 DEFAULTS = {
     "max_upload_speed": 0,
     "max_download_speed": 0,
+    # whether acknowledging received data counts as upload, and the like
+    "rate_limit_ip_overhead": True,
 }
 
 
@@ -40,7 +42,10 @@ def load(path=None):
     for name, value in found.items():
         if name not in DEFAULTS:
             raise SettingsError(f"{path}: unknown setting {name!r}; known are {', '.join(DEFAULTS)}")
-        if type(value) is not int or value < 0:
+        if type(DEFAULTS[name]) is bool:
+            if type(value) is not bool:
+                raise SettingsError(f"{path}: {name} must be true or false")
+        elif type(value) is not int or value < 0:
             raise SettingsError(f"{path}: {name} must be a whole number of KiB/s, or 0 for no limit")
     return {**DEFAULTS, **found}
 

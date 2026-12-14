@@ -29,7 +29,9 @@ class File(unittest.TestCase):
         self.assertEqual(default_path(), self.path)
         self.assertEqual(load(), DEFAULTS)      # no file is fine
         self.path.write_text("# mine\nmax_upload_speed = 250\n")
-        self.assertEqual(load(), {"max_upload_speed": 250, "max_download_speed": 0})
+        self.assertEqual(load(), {**DEFAULTS, "max_upload_speed": 250})
+        self.path.write_text("rate_limit_ip_overhead = false")
+        self.assertEqual(load(), {**DEFAULTS, "rate_limit_ip_overhead": False})
         self.path.write_bytes(b"\xef\xbb\xbfmax_download_speed = 1_000\r\n")
         self.assertEqual(load()["max_download_speed"], 1000)
         self.path.write_text("")
@@ -42,6 +44,8 @@ class File(unittest.TestCase):
                               ("max_upload_speed = 0.5", "max_upload_speed must be"),
                               ("max_upload_speed = true", "max_upload_speed must be"),
                               ("max_upload_speed = '5 MB'", "max_upload_speed must be"),
+                              ("rate_limit_ip_overhead = 0", "must be true or false"),
+                              ("rate_limit_ip_overhead = 'false'", "must be true or false"),
                               ("max_upload_speed: 5", "line 1")):
             self.path.write_text(text)
             with self.assertRaisesRegex(SettingsError, message) as caught:
@@ -123,6 +127,10 @@ class OnTheCommandLine(test_recovery.CommandLine):
         took, out = self.seconds("--max-down", "0")
         self.assertLess(took, 4)
         self.assertIn("speed limits: upload 70 KiB/s, download unlimited", out)
+        self.assertNotIn("overhead", out)
+        self.config.write_text("max_upload_speed = 70\nrate_limit_ip_overhead = false\n")
+        self.assertIn("speed limits: upload 70 KiB/s, download unlimited, without protocol overhead",
+                      self.seconds()[1])
         other = self.tmp / "other.toml"
         other.write_text("")
         self.assertNotIn("speed limits", self.seconds("--settings", other)[1])

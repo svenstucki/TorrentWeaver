@@ -383,7 +383,7 @@ class CommandLine(SwarmCase):
         p.send_signal(signal.SIGINT)
         out, _ = p.communicate(timeout=20)
         self.assertEqual(p.returncode, 3, out)
-        self.assertIn("run the same command to continue", out)
+        self.assertIn("Run the same command to continue", out)
 
 
 if __name__ == "__main__":
