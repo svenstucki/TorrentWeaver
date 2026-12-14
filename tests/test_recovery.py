@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from torrentweaver import _native
+from torrentweaver.cli import endpoint
 from torrentweaver.db import Database
 from torrentweaver.engine import STATE_DIR, Engine
 from torrentweaver.metainfo import Metainfo
@@ -242,6 +243,24 @@ class Tracker:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+class KnownPeer(SwarmCase):
+    def test_peer_that_nobody_announces(self):
+        """Another client on this computer, which no tracker or DHT tells us about."""
+        data, content = self.torrent({"A/a": noise(400_000, 1), "A/b": b"x"}, 64 * KiB)
+        s, _ = self.seed(data, content)
+        root = self.job()
+        self.add(root, data)
+        self.start(root, peers=[("127.0.0.1", s.listen_port())])
+        self.assertTrue(self.run_until(lambda: self.engine.done, 10))
+
+    def test_endpoints(self):
+        self.assertEqual(endpoint("localhost:1"), ("127.0.0.1", 1))
+        self.assertEqual(endpoint("[::1]:65535"), ("::1", 65535))
+        for bad in ("127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "::1:80", "example.com:80", ":80", "1.2.3.4:x"):
+            with self.assertRaises(ValueError, msg=bad):
+                endpoint(bad)
 
 
 class CommandLine(SwarmCase):

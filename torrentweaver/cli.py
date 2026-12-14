@@ -1,6 +1,7 @@
 """Command line interface."""
 
 import argparse
+import ipaddress
 import json
 import logging
 import os
@@ -32,6 +33,18 @@ def speed(text):
     if value < 0:
         raise ValueError
     return value
+
+
+def endpoint(text):
+    """127.0.0.1:6881 or [::1]:6881"""
+    ip, _, port = text.rpartition(":")
+    if ip.startswith("[") and ip.endswith("]"):
+        ip = str(ipaddress.IPv6Address(ip[1:-1]))
+    else:
+        ip = str(ipaddress.IPv4Address("127.0.0.1" if ip == "localhost" else ip))
+    if not 0 < int(port) < 65536:
+        raise ValueError
+    return ip, int(port)
 
 
 def percent(part, whole):
@@ -125,7 +138,7 @@ def cmd_run(args):
     signal.signal(signal.SIGTERM, stop)
 
     try:
-        engine = Engine(args.dir, settings, stall_after=args.stall_after)
+        engine = Engine(args.dir, settings, stall_after=args.stall_after, peers=args.peer)
     except (BlockingIOError, KeyError, TypeError, RuntimeError) as e:
         raise SystemExit(str(e.args[0] if e.args else e))
     try:
@@ -356,6 +369,8 @@ def main(argv=None):
                    help="upload limit in KiB/s, 0 for none; overrides the settings file")
     c.add_argument("--max-down", type=speed, metavar="KIB",
                    help="download limit in KiB/s, 0 for none; overrides the settings file")
+    c.add_argument("--peer", type=endpoint, action="append", default=[], metavar="IP:PORT",
+                   help="always try this peer, e.g. another client on this computer; may be repeated")
     c.add_argument("--no-dht", action="store_true")
     c.add_argument("--recheck", action="store_true", help="hash everything on disk before starting")
     c.add_argument("--stall-after", type=float, default=120, metavar="SECONDS",

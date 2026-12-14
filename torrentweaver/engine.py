@@ -127,7 +127,7 @@ class Slot:
 
 class Engine:
     def __init__(self, root, settings=None, *, plan_interval=1.0, stall_after=120.0,
-                 stall_retry=600.0, checkpoint_interval=60.0):
+                 stall_retry=600.0, checkpoint_interval=60.0, peers=()):
         self.root = Path(root).resolve()
         self.state_dir = self.root / STATE_DIR
         self.db = Database(self.state_dir / "state.db")
@@ -142,6 +142,7 @@ class Engine:
         self.stall_after = stall_after
         self.stall_retry = stall_retry
         self.checkpoint_interval = checkpoint_interval
+        self.peers = list(peers)            # (ip, port) to try for every torrent
 
         self.torrents = {}
         self.slots = {}
@@ -165,6 +166,8 @@ class Engine:
                 self._set_up(t)     # the last run stopped before getting to it
             self._start(t)
         self._read_new_torrents()
+        if self.peers:
+            self._later(30, self._call_peers)
 
     # -- loading and saving ---------------------------------------------------
 
@@ -307,6 +310,8 @@ class Engine:
         if t.resume:
             kw["resume"] = t.resume
         self.session.add(t.key, trackers=json.loads(r["trackers"]), **kw)
+        for ip, port in self.peers:
+            self.session.connect_peer(t.key, ip, port)
         t.priorities = None
         t.borrowed.clear()
         t.checked.clear()
@@ -486,6 +491,15 @@ class Engine:
         self._start(t)
         for ip, port in peers:
             self.session.connect_peer(t.key, ip, port)
+
+    def _call_peers(self):
+        # libtorrent gives up on peers after enough failures; these are wanted
+        for t in self.torrents.values():
+            connected = set(self.session.peers(t.key))
+            for ip, port in self.peers:
+                if (ip, port) not in connected:
+                    self.session.connect_peer(t.key, ip, port)
+        self._later(30, self._call_peers)
 
     def _alerts(self):
         for a in self.session.pop_alerts():

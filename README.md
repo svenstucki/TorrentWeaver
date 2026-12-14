@@ -79,6 +79,10 @@ another file. A misspelt or invalid setting is an error. Changes take effect at 
 
 ### Other options
 
+`--peer IP:PORT` always tries this peer, for every torrent. Use it for another client on
+the same computer, which is often not found otherwise: `--peer 127.0.0.1:43231`, with
+the port that client accepts incoming connections on.
+
 `--seed` keeps uploading afterwards, `--recheck` hashes
 everything on disk first, `--stall-after` sets how long a silent swarm gets before
 another is tried, and `--set NAME=VALUE` passes any libtorrent setting (for example
