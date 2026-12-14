@@ -49,6 +49,10 @@ SETTINGS = {
     # A torrent with nothing left to ask for must keep its peers: it still
     # tells us what its swarm holds, and may be needed again.
     "close_redundant_connections": False,
+    # Otherwise libtorrent knows one port per address. Local discovery and
+    # trackers tell us about ourselves, which would replace another client on
+    # this computer or behind the same router.
+    "allow_multiple_connections_per_ip": True,
     "seeding_outgoing_connections": True,
     "announce_to_all_trackers": True,
     "announce_to_all_tiers": True,

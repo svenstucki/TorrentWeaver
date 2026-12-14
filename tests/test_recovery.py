@@ -255,6 +255,18 @@ class KnownPeer(SwarmCase):
         self.start(root, peers=[("127.0.0.1", s.listen_port())])
         self.assertTrue(self.run_until(lambda: self.engine.done, 10))
 
+    def test_our_own_address_does_not_replace_it(self):
+        """Local discovery makes us hear our own announcements, from the same address."""
+        data, content = self.torrent({"A/a": noise(400_000, 1), "A/b": b"x"}, 64 * KiB)
+        s, _ = self.seed(data, content)
+        root = self.job()
+        key = self.add(root, data)
+        with mock.patch.dict(LOCAL):
+            del LOCAL["allow_multiple_connections_per_ip"]      # the program's own setting counts
+            e = self.start(root, peers=[("127.0.0.1", s.listen_port())])
+        e.session.connect_peer(key, "127.0.0.1", e.session.listen_port())
+        self.assertTrue(self.run_until(lambda: e.done, 10))
+
     def test_endpoints(self):
         self.assertEqual(endpoint("localhost:1"), ("127.0.0.1", 1))
         self.assertEqual(endpoint("[::1]:65535"), ("::1", 65535))
