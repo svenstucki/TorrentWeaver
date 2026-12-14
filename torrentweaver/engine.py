@@ -63,6 +63,10 @@ SETTINGS = {
     "peer_timeout": 300,
     "inactivity_timeout": 3600,
     "request_timeout": 90,
+    # Seconds' worth of data to ask for in advance. With a low upload limit,
+    # requests wait behind the data we send to the same peer. The default of 3
+    # then settles at two blocks for every one that we send.
+    "request_queue_time": 30,
     "max_peerlist_size": 20000,
     "connections_limit": 500,
     "active_downloads": -1,
@@ -131,7 +135,7 @@ class Slot:
 
 class Engine:
     def __init__(self, root, settings=None, *, plan_interval=1.0, stall_after=120.0,
-                 stall_retry=600.0, checkpoint_interval=60.0, peers=()):
+                 stall_retry=600.0, checkpoint_interval=60.0, peers=(), limit_loopback=False):
         self.root = Path(root).resolve()
         self.state_dir = self.root / STATE_DIR
         self.db = Database(self.state_dir / "state.db")
@@ -164,7 +168,7 @@ class Engine:
         self.store = _native.Store()
         self.session = None
         self._load()
-        self.session = _native.Session({**SETTINGS, **(settings or {})}, self.store)
+        self.session = _native.Session({**SETTINGS, **(settings or {})}, self.store, limit_loopback)
         for t in list(self.torrents.values()):
             if t.meta and not t.slots:
                 self._set_up(t)     # the last run stopped before getting to it

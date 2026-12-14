@@ -107,7 +107,8 @@ class SwarmCase(unittest.TestCase):
 
     def start(self, root, **kw):
         kw = {"plan_interval": 0.2, "stall_after": 5, "stall_retry": 10, **kw}
-        self.engine = Engine(root, LOCAL, **kw)
+        # our swarms are on this computer, and the limits are there to be tested
+        self.engine = Engine(root, LOCAL, **{"limit_loopback": True, **kw})
         return self.engine
 
     def connect(self, key, *sessions):

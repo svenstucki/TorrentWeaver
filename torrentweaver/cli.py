@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -201,6 +202,7 @@ def cmd_run(args):
         logging.info("speed limits: upload %s, download %s%s",
                      *(f"{x} KiB/s" if x else "unlimited" for x in speeds),
                      "" if settings["rate_limit_ip_overhead"] else ", without protocol overhead")
+    allow_open_files()
     stopping = []
 
     def stop(signum, frame):
@@ -211,7 +213,8 @@ def cmd_run(args):
     signal.signal(signal.SIGTERM, stop)
 
     try:
-        engine = Engine(args.dir, settings, stall_after=args.stall_after, peers=args.peer)
+        engine = Engine(args.dir, settings, stall_after=args.stall_after, peers=args.peer,
+                        limit_loopback=args.limit_loopback)
     except (BlockingIOError, KeyError, TypeError, RuntimeError) as e:
         raise SystemExit(str(e.args[0] if e.args else e))
     try:
@@ -225,6 +228,19 @@ def cmd_run(args):
         screen.replace([])
     print("\n".join(report(engine.last_snapshot, done, args.dir, time.time() - engine.started)))
     return 0 if done else 3
+
+
+def allow_open_files(wanted=10240):
+    """Every connection is an open file, and terminals on macOS allow 256."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY:
+        wanted = min(wanted, hard)
+    if soft == resource.RLIM_INFINITY or soft >= wanted:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    except (OSError, ValueError) as e:
+        logging.warning("only %d files can be open at once, which limits connections: %s", soft, e)
 
 
 class Screen:
@@ -537,6 +553,8 @@ def main(argv=None):
                    help="upload limit in KiB/s, 0 for none; overrides the settings file")
     c.add_argument("--max-down", type=speed, metavar="KIB",
                    help="download limit in KiB/s, 0 for none; overrides the settings file")
+    c.add_argument("--limit-loopback", action="store_true",
+                   help="apply the speed limits to other programs on this computer as well")
     c.add_argument("--peer", type=endpoint, action="append", default=[], metavar="IP:PORT",
                    help="always try this peer, e.g. another client on this computer; may be repeated")
     c.add_argument("--no-dht", action="store_true")

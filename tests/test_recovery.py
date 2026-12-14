@@ -300,7 +300,7 @@ class KnownPeer(SwarmCase):
 
 
 class CommandLine(SwarmCase):
-    LOCAL_ARGS = [x for k, v in LOCAL.items() for x in ("--set", f"{k}={v}")]
+    LOCAL_ARGS = ["--limit-loopback"] + [x for k, v in LOCAL.items() for x in ("--set", f"{k}={v}")]
 
     def setUp(self):
         super().setUp()
@@ -372,6 +372,18 @@ class CommandLine(SwarmCase):
         self.assertEqual((self.tmp / "dl/Film/film.mkv").read_bytes(), movie)
         self.tw("clean", "dl")
         self.assertEqual(sorted(x.name for x in (self.tmp / "dl").iterdir()), ["Film"])
+
+    def test_low_limit_on_open_files(self):
+        """Terminals on macOS allow 256, and every connection counts."""
+        data, content = self.torrent({"A/a": noise(400_000, 1), "A/b": b"x"}, 16 * KiB)
+        (self.tmp / "a.torrent").write_bytes(data)
+        s, _ = self.seed(data, content)
+        self.tw("add", "few", "a.torrent")
+        r = subprocess.run(["sh", "-c", 'ulimit -Sn 24 && exec "$0" "$@"', str(PROJECT / "tw"), "run", "few",
+                            "--peer", f"127.0.0.1:{s.listen_port()}", *self.LOCAL_ARGS],
+                           cwd=self.tmp, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Too many open files", r.stdout + r.stderr)
 
     def test_ctrl_c(self):
         t, _ = self.torrent({"F/f.bin": noise(500_000, 1)}, 32 * KiB)

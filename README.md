@@ -70,7 +70,8 @@ rate_limit_ip_overhead = false
 ```
 
 The limits apply to all peers of one running `tw run` together, including peers on
-your local network. If you run several downloads at once, each gets its own limit.
+your local network, but not to other programs on the same computer. If you run
+several downloads at once, each gets its own limit.
 
 By default they cover protocol overhead. A very low upload limit then slows downloads
 too, because acknowledging received data counts as upload: in tests, downloads reached

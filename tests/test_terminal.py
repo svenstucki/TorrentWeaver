@@ -92,7 +92,7 @@ class Terminal:
 
 
 class OnATerminal(test_recovery.CommandLine):
-    test_whole_story = test_ctrl_c = None
+    test_whole_story = test_ctrl_c = test_low_limit_on_open_files = None
 
     def terminal(self, *args, **kw):
         t = Terminal(args, self.tmp, **kw)

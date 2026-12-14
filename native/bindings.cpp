@@ -155,7 +155,8 @@ void apply_settings(lt::settings_pack& pack, py::dict const& settings)
 class session
 {
 public:
-	session(py::dict const& settings, std::shared_ptr<tw::store> st) : m_store(std::move(st))
+	session(py::dict const& settings, std::shared_ptr<tw::store> st, bool const limit_loopback)
+		: m_store(std::move(st))
 	{
 		lt::session_params p;
 		apply_settings(p.settings, settings);
@@ -168,7 +169,7 @@ public:
 		if (m_store) p.disk_io_constructor = tw::shared_disk_constructor(m_store);
 		py::gil_scoped_release rel;
 		m_ses = std::make_unique<lt::session>(std::move(p));
-		if (m_store) limit_local_peers();
+		if (m_store) limit_local_peers(limit_loopback);
 	}
 
 	~session() { close(); }
@@ -186,14 +187,21 @@ public:
 	}
 
 	// libtorrent exempts peers on local networks from the rate limits. We
-	// promise a maximum, so they count towards the global limit as well.
-	void limit_local_peers()
+	// promise a maximum, so they count towards the global limit as well. Other
+	// programs on this computer don't: that traffic never reaches a network.
+	void limit_local_peers(bool const loopback)
 	{
 		lt::ip_filter f = m_ses->get_peer_class_filter();
 		auto const global = std::uint32_t(1) << static_cast<std::uint32_t>(lt::session::global_peer_class_id);
 		auto const ranges = f.export_filter();
 		for (auto const& r : std::get<0>(ranges)) f.add_rule(r.first, r.last, r.flags | global);
 		for (auto const& r : std::get<1>(ranges)) f.add_rule(r.first, r.last, r.flags | global);
+		if (!loopback)
+		{
+			auto const local = std::uint32_t(1) << static_cast<std::uint32_t>(lt::session::local_peer_class_id);
+			f.add_rule(lt::make_address("127.0.0.0"), lt::make_address("127.255.255.255"), local);
+			f.add_rule(lt::make_address("::1"), lt::make_address("::1"), local);
+		}
 		m_ses->set_peer_class_filter(f);
 	}
 
@@ -575,8 +583,8 @@ PYBIND11_MODULE(_native, m)
 		.def("drain", &store::drain, release_gil());
 
 	py::class_<session>(m, "Session")
-		.def(py::init<py::dict const&, std::shared_ptr<store>>(), "settings"_a = py::dict()
-			, "store"_a = std::shared_ptr<store>())
+		.def(py::init<py::dict const&, std::shared_ptr<store>, bool>(), "settings"_a = py::dict()
+			, "store"_a = std::shared_ptr<store>(), "limit_loopback"_a = false)
 		.def("close", &session::close)
 		.def("apply_settings", &session::apply)
 		.def("listen_port", &session::listen_port, release_gil())

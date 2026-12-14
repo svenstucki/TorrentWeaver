@@ -62,6 +62,7 @@ class File(unittest.TestCase):
 
 class Limits(SwarmCase):
     SIZE = 3_000_000
+    limit_loopback = True
 
     def setUp(self):
         super().setUp()
@@ -73,7 +74,7 @@ class Limits(SwarmCase):
         root = self.job(f"job{self.count}")
         key = self.add(root, self.data)
         with mock.patch.dict(LOCAL, settings):
-            e = self.start(root)
+            e = self.start(root, limit_loopback=self.limit_loopback)
         self.connect(key, s)
         began = time.monotonic()
         self.assertTrue(self.run_until(lambda: e.done, 30))
@@ -94,6 +95,34 @@ class Limits(SwarmCase):
         self.assertGreaterEqual(leech.status(1)["downloaded"], self.SIZE)
         return self.SIZE / (time.monotonic() - began)
 
+    def test_this_computer_is_exempt(self):
+        with mock.patch.object(self, "limit_loopback", False):
+            self.assertGreater(self.download(download_rate_limit=500_000), 2_000_000)
+            self.assertGreater(self.upload(500_000), 2_000_000)
+
+    def test_low_upload_limit_does_not_hold_back_downloads(self):
+        """Requests wait behind the data that we send to the same peer."""
+        mib = 1024 * KiB
+        data, content = self.torrent({"A/a": noise(24 * mib, 1), "A/b": b"x"}, 256 * KiB)
+        first, second = (self.seed(data, content, {"A/a": x})[0]
+                         for x in ([(4 * mib, 24 * mib)], [(0, 4 * mib)]))
+        root = self.job()
+        key = self.add(root, data)
+        with mock.patch.dict(LOCAL, rate_limit_ip_overhead=False):
+            e = self.start(root)
+
+        def downloaded():
+            return e.session.status(key)["downloaded"]
+        self.connect(key, first)
+        self.assertTrue(self.run_until(lambda: downloaded() > 3 * mib, 20))
+        first.close()
+        # now the second peer wants what we have, and has what we want
+        e.session.apply_settings({"upload_rate_limit": 5_000})
+        self.connect(key, second)
+        before = downloaded()
+        # (with libtorrent's default: 0.4 MiB in 30 seconds)
+        self.assertTrue(self.run_until(lambda: downloaded() - before > 3 * mib, 30), downloaded() - before)
+
     def test_limits_hold_for_local_peers_too(self):
         self.assertLess(self.download(download_rate_limit=1_000_000), 1_100_000)
         self.assertLess(self.upload(1_000_000), 1_100_000)
@@ -102,7 +131,7 @@ class Limits(SwarmCase):
 
 
 class OnTheCommandLine(test_recovery.CommandLine):
-    test_whole_story = test_ctrl_c = None
+    test_whole_story = test_ctrl_c = test_low_limit_on_open_files = None
 
     def seconds(self, *args):
         self.count += 1
