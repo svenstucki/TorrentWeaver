@@ -1,0 +1,129 @@
+# TorrentWeaver
+
+Completes poorly seeded downloads by combining several torrents.
+
+Popular files often exist in many torrents: other releases, other folder names,
+other piece sizes. When each swarm is missing something, an ordinary client gets
+stuck in all of them. TorrentWeaver treats the torrents as sources for one
+download. A byte verified through any of them counts for all of them.
+
+It handles v1, v2 and hybrid torrents, and magnet links. Completion comes first;
+speed is secondary.
+
+## Build
+
+Needs a C++17 compiler, CMake, Ninja, OpenSSL 3, Python 3.11+ and
+[uv](https://docs.astral.sh/uv/). Built and tested on macOS (arm64) with Python
+3.13 only.
+
+```bash
+scripts/build.sh
+```
+
+This fetches the libtorrent and Boost sources and pybind11 into the project
+folder and installs nothing elsewhere. The first build takes one to two minutes.
+
+## Use
+
+```bash
+./tw compare one.torrent two.torrent            # what do they have in common?
+./tw add ~/dl/film one.torrent                  # a target: you want its files
+./tw add -c ~/dl/film two.torrent 'magnet:?…'   # contributors: they only help
+./tw run ~/dl/film                              # until complete; Ctrl-C any time
+```
+
+| Command | Purpose |
+|---|---|
+| `tw add DIR TORRENT...` | Add targets, or contributors with `-c`. Works while `run` is active. |
+| `tw run DIR` | Download until every wanted file is complete. Running it again resumes. |
+| `tw status DIR [-f] [-r]` | Progress per torrent, per file (`-f`), and missing byte ranges (`-r`). |
+| `tw matches DIR` | Which files were recognised as the same, and on what evidence. |
+| `tw compare FILES...` | Match `.torrent` files against each other without downloading. |
+| `tw verify DIR` | Hash the files on disk against every torrent again. |
+| `tw clean DIR` | Delete the working data when you are done. |
+
+`tw run` can stay up for weeks. "Not held by any connected peer" in its status is
+the amount that no swarm can supply right now; it keeps looking. If you find
+another torrent with the file, `tw add -c` it to the running download.
+
+Finished files appear under the target torrent's own names. Everything else is in
+`DIR/.torrentweaver`. Existing files are never overwritten.
+
+Useful options of `run`: `--seed` keeps uploading afterwards, `--recheck` hashes
+everything on disk first, `--stall-after` sets how long a silent swarm gets before
+another is tried, and `--set NAME=VALUE` passes any libtorrent setting (for example
+`--set outgoing_interfaces=tun0`).
+
+As with any BitTorrent client, your address is visible to every swarm you join, and
+verified data is uploaded to its peers. Only add torrents you may share.
+
+## How it works
+
+**Matching.** Equal v2 Merkle roots settle it. So do equal v1 piece hashes where
+piece size and alignment agree. Otherwise files of equal size are *candidates*:
+once one torrent has verified some bytes, they are hashed against the other
+torrent's pieces. That needs no peers in the other swarm. Short pieces and runs of
+zeros are not accepted as proof.
+
+**Shared storage.** Files proven identical share one file on disk. libtorrent's disk
+layer is replaced (`native/`), so every torrent reads and writes the same bytes.
+Incoming blocks wait in a staging area and reach the shared file only after
+their piece passes the hash of the torrent they came from.
+
+**Verification.** Each torrent keeps its own record of passed pieces, and verified
+byte ranges are derived from those records alone. A piece assembled from other
+torrents' data must still pass this torrent's hash. If shared data ever fails one,
+the files are separated again and each torrent keeps what it verified.
+
+**Scheduling.** Torrents cut a file at different places, so missing bytes are split
+at every piece boundary of every torrent. Each stretch has a rarity: the number of
+peers holding it across all swarms. The rarest go first, each to the piece that
+wastes the least. Inside a piece, only blocks missing from shared storage are requested.
+
+**Nearly identical files**, such as the same recording with different tags, are kept
+apart but still exchange the pieces that match.
+
+**Interruptions.** Data is synced to disk before it is recorded as verified, so a
+crash costs about a minute of progress at most. Finished files that changed on disk
+are checked at the next start.
+
+### What "complete" means
+
+`tw status -f` shows the evidence for each finished file:
+
+- `whole-file v2 hash of X`: the entire file matches the hash in torrent X.
+- `every piece of X`: every piece of X that touches the file passed.
+- `stitched`: every byte passed some torrent's hash, but no single torrent confirms
+  the whole file, because pieces at its edges also contain parts of files that are
+  still missing. It becomes one of the above if those arrive.
+
+## Limits
+
+- Files must have the same size, and matching data must be at the same position. Data
+  shifted by an insertion is not found.
+- If no verified piece connects two same-size files, nothing proves they are the
+  same. Both are then used as possible sources, but never mixed without proof.
+- A torrent cannot be removed from a download once added.
+- If you move or delete a finished file before `tw clean`, the next `run` fetches it again.
+- A file wanted by two target torrents is stored once and hard-linked, so editing
+  one copy in place changes both.
+
+## Tests
+
+```bash
+.venv/bin/python -m unittest -v
+```
+
+They run real swarms on localhost, with seeds that use libtorrent's own storage and
+are missing chosen parts. `tests/test_random.py` compares random scenarios with what
+the swarms could supply in theory; `TW_ROUNDS=100 TW_SEED=1` runs more of them.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `native/` | C++: shared storage, libtorrent disk backend, Python bindings |
+| `torrentweaver/engine.py` | Ties it together: sharing, merging, splitting, saving |
+| `torrentweaver/planner.py` | Which piece from which swarm |
+| `torrentweaver/matching.py` | Which files are the same |
+| `torrentweaver/verify.py` | Independent check of the result |
