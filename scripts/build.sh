@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds TorrentWeaver inside the project folder. Safe to run again.
 #
-# Needs: a C++17 compiler, CMake, Ninja, OpenSSL 3, Python 3.11+ and uv.
+# Needs: a C++17 compiler, CMake, Ninja, patch, OpenSSL 3, Python 3.11+ and uv.
 # Downloads into .deps/ and .venv/: libtorrent and Boost sources (checked
 # against the hashes below) and pybind11. Nothing is installed system-wide.
 set -eu
@@ -16,7 +16,7 @@ BOOST=boost-1.92.0-b2-nodocs.tar.xz
 BOOST_URL=https://github.com/boostorg/boost/releases/download/boost-1.92.0/$BOOST
 BOOST_SHA=ea7b982002cc9dfbe59b0b217b206f470dc75f3de0bb2973d844118934d82411
 
-for tool in cmake ninja uv curl; do
+for tool in cmake ninja uv curl patch; do
 	command -v $tool >/dev/null || { echo "missing: $tool" >&2; exit 1; }
 done
 if [ -z "${OPENSSL_ROOT_DIR:-}" ] && command -v brew >/dev/null; then
@@ -49,6 +49,11 @@ unpack() { # archive target [members...]
 	mv .deps/tmp ".deps/$target"
 }
 unpack "$LT" libtorrent
+# also reaches a tree that was unpacked before the patch existed
+dht=.deps/libtorrent/src/kademlia/dht_tracker.cpp
+if grep -q 'e\["v"\] =' $dht; then
+	patch -s -d .deps/libtorrent -p1 <patches/libtorrent-no-dht-version.patch
+fi
 unpack "$BOOST" boost 'boost-1.92.0/boost' 'boost-1.92.0/LICENSE_1_0.txt'
 
 [ -d .venv ] || uv venv --python "$PYTHON" .venv

@@ -1,0 +1,20 @@
+Leave the optional "v" key out of DHT messages. It names the library and its
+version, and there is no setting for it.
+
+--- a/src/kademlia/dht_tracker.cpp
++++ b/src/kademlia/dht_tracker.cpp
+@@ -672,14 +672,6 @@
+ 	{
+ 		TORRENT_ASSERT(m_nodes.find(s) != m_nodes.end());
+ 
+-		static_assert(lt::version_minor < 16, "version number not supported by DHT");
+-		// tiny only has 4 bits, saturate rather than overflow into minor
+-		static char const ver[] = {'L',
+-			'T',
+-			lt::version_major,
+-			char((lt::version_minor << 4) | std::min(lt::version_tiny, 15))};
+-		e["v"] = std::string(ver, ver+ 4);
+-
+ 		m_send_buf.clear();
+ 		bencode(std::back_inserter(m_send_buf), e);
+ 

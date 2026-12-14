@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from itertools import islice, product
 from pathlib import Path
 
-from . import __version__, _native
+from . import _native
 from .db import Database
 from .matching import (CANDIDATE, DIFFERENT, MAX_FAILURES, SAME, SIMILAR, Pair, find_pairs)
 from .metainfo import BLOCK, Metainfo, merkle_root
@@ -37,7 +37,15 @@ STATE_DIR = ".torrentweaver"
 
 # Tuned for staying connected to few, slow, unreliable peers for a long time.
 SETTINGS = {
-    "user_agent": f"TorrentWeaver/{__version__} libtorrent/{_native.libtorrent_version}",
+    # Say nothing about who we are. See also plain_handshake in shared_disk.cpp
+    # and patches/. The user agent is the one libtorrent uses in this mode; set
+    # here as well because it would use ours for private torrents.
+    "anonymous_mode": True,
+    "user_agent": "curl/7.81.0",
+    "peer_fingerprint": "",         # makes peer IDs entirely random
+    "report_redundant_bytes": False,
+    # libtorrent's own default is a server that only its users contact
+    "dht_bootstrap_nodes": "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881",
     # A torrent with nothing left to ask for must keep its peers: it still
     # tells us what its swarm holds, and may be needed again.
     "close_redundant_connections": False,

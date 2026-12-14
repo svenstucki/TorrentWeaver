@@ -12,7 +12,7 @@ speed is secondary.
 
 ## Build
 
-Needs a C++17 compiler, CMake, Ninja, OpenSSL 3, Python 3.11+ and
+Needs a C++17 compiler, CMake, Ninja, `patch`, OpenSSL 3, Python 3.11+ and
 [uv](https://docs.astral.sh/uv/). Built and tested on macOS (arm64) with Python
 3.13 only.
 
@@ -75,8 +75,28 @@ everything on disk first, `--stall-after` sets how long a silent swarm gets befo
 another is tried, and `--set NAME=VALUE` passes any libtorrent setting (for example
 `--set outgoing_interfaces=tun0`).
 
-As with any BitTorrent client, your address is visible to every swarm you join, and
+### Privacy
+
+As with any BitTorrent client, your IP address is visible to every swarm you join, and
 verified data is uploaded to its peers. Only add torrents you may share.
+
+The program does not say what it is. No name or version, neither its own nor
+libtorrent's, is sent to trackers, peers, web seeds, the DHT or your router:
+
+- Peer IDs are entirely random, and differ per torrent and per connection.
+- Trackers see the user agent `curl/7.81.0`, libtorrent's choice for anonymous use. Web
+  seeds see none.
+- The peer handshake has no client name, nor the fields that only libtorrent sends.
+- DHT messages carry no version. libtorrent has no setting for that, so
+  `scripts/build.sh` applies a small patch from `patches/`.
+- The DHT is joined through commonly used servers instead of libtorrent's own.
+
+This does not make you anonymous. Somebody who studies the traffic closely can still
+tell libtorrent by its behaviour, and local peer discovery announces your torrents'
+hashes on your own network (`--set enable_lsd=false` turns it off).
+
+Private trackers that only admit known clients will refuse an unknown one. For those,
+`--set user_agent=…` and `--set peer_fingerprint=…` override the values above.
 
 ## How it works
 
@@ -144,6 +164,7 @@ the swarms could supply in theory; `TW_ROUNDS=100 TW_SEED=1` runs more of them.
 | Path | Contents |
 |---|---|
 | `native/` | C++: shared storage, libtorrent disk backend, Python bindings |
+| `patches/` | Changes to libtorrent, applied by the build script |
 | `torrentweaver/engine.py` | Ties it together: sharing, merging, splitting, saving |
 | `torrentweaver/planner.py` | Which piece from which swarm |
 | `torrentweaver/matching.py` | Which files are the same |

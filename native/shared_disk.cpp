@@ -244,12 +244,31 @@ private:
 	std::vector<std::weak_ptr<lt::disk_observer>> m_observers;
 };
 
+// Trims the extension handshake down to what many clients send. The rest only
+// libtorrent sends, and others can do without it: how long ago a seed was seen,
+// "share mode", and a message for giving up pieces.
+struct plain_handshake final : lt::peer_plugin
+{
+	void add_handshake(lt::entry& h) override
+	{
+		h.dict().erase("v");
+		h.dict().erase("complete_ago");
+		h["m"].dict().erase("lt_donthave");
+		h["m"].dict().erase("share_mode");
+		// what the protocol suggests; we accept more
+		h["reqq"] = 250;
+	}
+};
+
 struct commit_plugin final : lt::torrent_plugin
 {
 	commit_plugin(std::shared_ptr<store> st, int const key) : m_store(std::move(st)), m_key(key) {}
 	// called once the piece has passed this torrent's hash, v1 or v2
 	void on_piece_pass(lt::piece_index_t const p) override
 	{ m_store->commit(m_key, static_cast<int>(p)); }
+
+	std::shared_ptr<lt::peer_plugin> new_connection(lt::peer_connection_handle const&) override
+	{ return std::make_shared<plain_handshake>(); }
 
 private:
 	std::shared_ptr<store> m_store;
