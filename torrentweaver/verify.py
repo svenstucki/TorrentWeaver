@@ -54,6 +54,15 @@ def piece_payload(root, meta, slots, piece):
     return bytes(buf), bytes(buf[:used])
 
 
+def check(root, meta, slots, piece):
+    """True or False, or None if there is no hash to compare with."""
+    data = piece_payload(root, meta, slots, piece)
+    if data is None:
+        return False
+    blocks = [sha256(data[1][i:i + BLOCK]).digest() for i in range(0, len(data[1]), BLOCK)]
+    return meta.check(piece, sha1(data[0]).digest(), blocks if meta.has_v2 else [])
+
+
 def verify(root, db, only_recorded=True, progress=None):
     """Hash pieces from disk. Yields one summary dict per torrent."""
     for row, meta, slots in load(db):
@@ -63,12 +72,7 @@ def verify(root, db, only_recorded=True, progress=None):
         for p in range(meta.num_pieces):
             if only_recorded and not have[p]:
                 continue
-            data = piece_payload(root, meta, slots, p)
-            if data is None:
-                verdict = False
-            else:
-                blocks = [sha256(data[1][i:i + BLOCK]).digest() for i in range(0, len(data[1]), BLOCK)]
-                verdict = meta.check(p, sha1(data[0]).digest(), blocks if meta.has_v2 else [])
+            verdict = check(root, meta, slots, p)
             if verdict:
                 good += 1
                 passed[p] = 1
@@ -78,6 +82,17 @@ def verify(root, db, only_recorded=True, progress=None):
                 bad.append(p)
             if progress:
                 progress(meta, p)
+        if bad and only_recorded:
+            # A running download may have moved files since we asked where they are.
+            for row, meta, slots in (x for x in load(db) if x[0]["id"] == row["id"]):
+                have = row["have"] or bytes(meta.num_pieces)
+                again, bad = [p for p in bad if have[p]], []
+                for p in again:
+                    if check(root, meta, slots, p):
+                        good += 1
+                        passed[p] = 1
+                    else:
+                        bad.append(p)
         files = {}
         for f in meta.payload_files:
             ps = meta.pieces(f)

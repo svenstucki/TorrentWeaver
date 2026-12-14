@@ -131,6 +131,22 @@ class Recovery(SwarmCase):
         self.assertLess(got, 600_000)       # not the whole file again
         self.assertEqual(self.failed_pieces(root), {})
 
+    def test_verify_while_files_are_moved(self):
+        """A running download moves each file that it finishes."""
+        movie, root, seeds = self.two()
+        self.finish(root, seeds)
+        db = Database(root / STATE_DIR / "state.db")
+        self.addCleanup(db.close)
+
+        def move(meta, piece):
+            if (root / "A/m.mkv").exists():
+                (root / "A/m.mkv").rename(root / "A/moved.mkv")
+                with db.transaction() as c:
+                    c.execute("UPDATE slots SET path = 'A/moved.mkv' WHERE path = 'A/m.mkv'")
+        results = list(verify(root, db, progress=move))
+        self.assertEqual([r["failed"] for r in results], [[]] * len(results))
+        self.assertEqual([r["passed"] for r in results], [r["pieces"] for r in results])
+
     def test_silent_damage(self):
         """Damage that leaves the modification time alone needs a recheck."""
         movie, root, seeds = self.two()
