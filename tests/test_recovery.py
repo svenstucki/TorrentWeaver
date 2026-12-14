@@ -5,6 +5,7 @@ import json
 import os
 import random
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -266,6 +267,29 @@ class KnownPeer(SwarmCase):
             e = self.start(root, peers=[("127.0.0.1", s.listen_port())])
         e.session.connect_peer(key, "127.0.0.1", e.session.listen_port())
         self.assertTrue(self.run_until(lambda: e.done, 10))
+
+    def test_one_client_at_two_addresses(self):
+        """Most clients have a fixed peer ID. The connection that works must stay."""
+        data, content = self.torrent({"A/a": noise(400_000, 1), "A/b": b"x"}, 64 * KiB)
+        with socket.create_server(("127.0.0.1", 0)) as a, socket.create_server(("127.0.0.1", 0)) as b:
+            ports = [s.getsockname()[1] for s in (a, b)]
+        s, _ = self.seed(data, content, {"A/a": [(0, 70_000)]},     # incomplete, so that we go on
+                         {"listen_interfaces": ",".join(f"127.0.0.1:{p}" for p in ports),
+                          "peer_fingerprint": "-BI4200-abcdefghijkl"})
+        root = self.job()
+        key = self.add(root, data)
+        e = self.start(root, peers=[("127.0.0.1", ports[0])])
+
+        def connected():
+            return [p for _, p in e.session.peers(key) if p in ports]
+        self.assertTrue(self.run_until(lambda: e.session.status(key)["downloaded"] > 0, 10))
+        self.assertEqual(connected(), ports[:1])
+        for _ in range(6):      # each of these used to be a toss-up
+            e.session.connect_peer(key, "127.0.0.1", ports[1])
+            end = time.monotonic() + 1.5
+            while time.monotonic() < end:
+                e.tick(50)
+                self.assertIn(ports[0], connected())
 
     def test_endpoints(self):
         self.assertEqual(endpoint("localhost:1"), ("127.0.0.1", 1))

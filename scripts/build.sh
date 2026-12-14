@@ -49,11 +49,12 @@ unpack() { # archive target [members...]
 	mv .deps/tmp ".deps/$target"
 }
 unpack "$LT" libtorrent
-# also reaches a tree that was unpacked before the patch existed
-dht=.deps/libtorrent/src/kademlia/dht_tracker.cpp
-if grep -q 'e\["v"\] =' $dht; then
-	patch -s -d .deps/libtorrent -p1 <patches/libtorrent-no-dht-version.patch
-fi
+# also reaches a tree that was unpacked before a patch existed
+for p in patches/libtorrent-*.patch; do
+	# what can be taken out again is already in
+	patch -R -f --dry-run -d .deps/libtorrent -p1 <"$p" >/dev/null 2>&1 ||
+		patch -s -d .deps/libtorrent -p1 <"$p"
+done
 unpack "$BOOST" boost 'boost-1.92.0/boost' 'boost-1.92.0/LICENSE_1_0.txt'
 
 [ -d .venv ] || uv venv --python "$PYTHON" .venv

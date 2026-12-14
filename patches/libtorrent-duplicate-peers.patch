@@ -1,0 +1,40 @@
+Keep a working connection when the same client turns up at another address.
+
+--- a/src/bt_peer_connection.cpp
++++ b/src/bt_peer_connection.cpp
+@@ -3586,20 +3586,25 @@
+ 				if (p)
+ 				{
+ 					TORRENT_ASSERT(p->pid() == pid);
+-					// we found another connection with the same peer-id
+-					// which connection should be closed in order to be
+-					// sure that the other end closes the same connection?
+-					// the peer with greatest peer-id is the one allowed to
+-					// initiate connections. So, if our peer-id is greater than
+-					// the others, we should close the incoming connection,
+-					// if not, we should close the outgoing one.
+-					if ((pid < m_our_peer_id) == is_outgoing())
++					// We found another connection with the same peer-id. Ours
++					// differs on every connection, so the other end can't tell
++					// that both are us, and comparing IDs would pick one at
++					// random, again and again. Keep the one we have, unless it
++					// has gone silent or the new one is closer: clients often
++					// exempt local addresses from their rate limits.
++					auto const closeness = [](peer_connection const& c) {
++						address const a = c.remote().address();
++						return a.is_loopback() ? 2 : aux::is_local(a) ? 1 : 0;
++					};
++					if (closeness(*this) > closeness(*p)
++						|| aux::time_now() - p->last_received() > seconds(150))
+ 					{
+-						p->disconnect(errors::duplicate_peer_id, operation_t::bittorrent);
++						p->disconnect(errors::duplicate_peer_id, operation_t::bittorrent, failure);
+ 					}
+ 					else
+ 					{
+-						disconnect(errors::duplicate_peer_id, operation_t::bittorrent);
++						// counts as a failure, so that it is tried less and less
++						disconnect(errors::duplicate_peer_id, operation_t::bittorrent, failure);
+ 						return;
+ 					}
+ 				}
