@@ -92,14 +92,16 @@ class SwarmCase(unittest.TestCase):
         Database(root / STATE_DIR / "state.db", create=True).close()
         return root
 
-    def add(self, root, torrent=None, magnet=None, role="target"):
+    def add(self, root, torrent=None, magnet=None, role="target", trackers=()):
         db = Database(root / STATE_DIR / "state.db")
         try:
             if torrent:
                 m = Metainfo.from_torrent(torrent)
-                return db.add_torrent(role, m.name, torrent=torrent, v1=m.v1_hash, v2=m.v2_hash)
+                return db.add_torrent(role, m.name, torrent=torrent, v1=m.v1_hash, v2=m.v2_hash,
+                                      trackers=trackers)
             d = _native.parse_magnet(magnet)
-            return db.add_torrent(role, magnet, magnet=magnet, v1=d["info_hash_v1"], v2=d["info_hash_v2"])
+            return db.add_torrent(role, magnet, magnet=magnet, v1=d["info_hash_v1"], v2=d["info_hash_v2"],
+                                  trackers=trackers)
         finally:
             db.close()
 

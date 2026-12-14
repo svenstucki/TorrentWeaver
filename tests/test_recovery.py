@@ -87,6 +87,25 @@ class Recovery(SwarmCase):
         self.assertEqual(history, sorted(history))
         self.assertEqual((root / "A/m.mkv").read_bytes(), movie)
 
+    def test_trackers_hear_that_we_download(self):
+        """"paused" would mean that we want nothing, and may get us no seeds."""
+        tracker = Tracker()
+        self.addCleanup(tracker.close)
+        keys = []
+        root = self.job()
+        for i, role in enumerate(("target", "contributor")):
+            data, _ = self.torrent({f"{i}/m": noise(500_000, 1), f"{i}/x": noise(i + 1, 2)}, (64 << i) * KiB)
+            keys.append(Metainfo.from_torrent(data).v1_hash)
+            self.add(root, data, role=role, trackers=[tracker.url])
+        self.start(root)
+        for _ in range(2):      # a resumed download as well
+            self.run_until(lambda: {k for k, _ in tracker.events} == set(keys), 10)
+            first = {k: e for k, e in reversed(tracker.events)}
+            self.assertEqual(first, dict.fromkeys(keys, "started"))
+            self.stop()
+            tracker.events.clear()
+            self.start(root)
+
     def test_resume_costs_nothing(self):
         movie, root, seeds = self.two()
         e = self.start(root)
@@ -198,12 +217,14 @@ class Tracker:
 
     def __init__(self):
         self.peers = {}         # info hash -> [port]
+        self.events = []        # (info hash, event) in order of arrival
         tracker = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, encoding="latin-1")
                 key = q["info_hash"][0].encode("latin-1")
+                tracker.events.append((key, q.get("event", [""])[0]))
                 peers = b"".join(b"\x7f\0\0\x01" + p.to_bytes(2, "big") for p in tracker.peers.get(key, []))
                 body = b"d8:intervali5e5:peers%d:%se" % (len(peers), peers)
                 self.send_response(200)

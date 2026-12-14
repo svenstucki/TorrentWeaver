@@ -271,6 +271,20 @@ public:
 					if (u.second[std::size_t(i)] == '\1') b.set_bit(i);
 				p.unfinished_pieces[lt::piece_index_t(u.first)] = std::move(b);
 			}
+			// Until the planner has chosen, ask for one piece. Wanting nothing
+			// would have the first announce tell trackers that we are done,
+			// and they may keep seeds from us until the next one.
+			if (p.ti)
+			{
+				auto const n = std::size_t(p.ti->num_pieces());
+				std::size_t missing = 0;
+				while (have && missing < std::min(n, have->size()) && (*have)[missing] == '\1') ++missing;
+				if (missing < n)
+				{
+					p.piece_priorities.assign(missing + 1, lt::dont_download);
+					p.piece_priorities.back() = lt::low_priority;
+				}
+			}
 			tw::attach(p, m_store, key);
 		}
 		else p.save_path = save_path;
