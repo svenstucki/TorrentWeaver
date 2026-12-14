@@ -3,7 +3,9 @@
 import http.server
 import logging
 import os
+import sys
 import threading
+import time
 import unittest
 
 from torrentweaver.db import Database
@@ -278,6 +280,58 @@ class NotTheSame(Complementary):
                 self.assertEqual((root / "B/song.mp3").read_bytes(), two)
                 self.stop()
                 self.check_disk(root)
+
+    def test_split_with_commits_in_the_same_batch(self):
+        """What was saved before a split went to the old file, also if we hear of it later."""
+        class Batches:
+            """From the merge on, holds events back until a conflict has company."""
+            def __init__(self, engine):
+                self.engine, self.store = engine, engine.store
+                self.waiting, self.until, self.hit = [], None, False
+
+            def __getattr__(self, name):
+                return getattr(self.store, name)
+
+            def pop_events(self):
+                self.waiting += self.store.pop_events()
+                if self.until is None and len(self.engine.slots) == 1:
+                    # no new plan, or it would not fetch the same bytes twice
+                    self.until, self.engine.plan_at = time.monotonic() + 5, float("inf")
+                exclusive = sys._getframe(2).f_code.co_name == "_exclusive"
+                if self.until and not self.hit:
+                    first = next((i for i, x in enumerate(self.waiting) if x[0] == "conflict"), None)
+                    self.hit = first is not None and any(
+                        x[:2] == ("committed", self.waiting[first][1]) for x in self.waiting[first:])
+                    if self.hit or time.monotonic() > self.until:
+                        self.until, self.engine.plan_at = 0, 0
+                    elif not exclusive:
+                        return []
+                events, self.waiting = self.waiting, []
+                return events
+
+        one = noise(1_000_000, 1)
+        two = one[:500_000] + b"CHANGEDTAG" + one[500_010:]
+        # names without any likeness, so that both are fetched before they are compared
+        t1, c1 = self.torrent({"A/qqq.one": one}, 32 * KiB)
+        t2, c2 = self.torrent({"B/zzzzzzz.two": two}, 16 * KiB)
+        s1, _ = self.seed(t1, c1)
+        s2, _ = self.seed(t2, c2)
+        for attempt in range(20):
+            root = self.job(f"job{attempt}")
+            k1, k2 = self.add(root, t1), self.add(root, t2)
+            e = self.start(root)
+            e.store = batches = Batches(e)
+            e.session.apply_settings({"download_rate_limit": 1_500_000})
+            self.connect(k1, s1)
+            self.connect(k2, s2)
+            self.assertTrue(self.run_until(lambda: e.done, 40), e.snapshot())
+            self.assertTrue((root / "A/qqq.one").read_bytes() == one, "first file is damaged")
+            self.assertTrue((root / "B/zzzzzzz.two").read_bytes() == two, "second file is damaged")
+            self.stop()
+            self.check_disk(root)
+            if batches.hit:
+                return
+        self.fail("the situation never came up")
 
     def test_near_identical_helper(self):
         # The only copy of the missing part is in a slightly different file.

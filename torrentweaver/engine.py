@@ -446,6 +446,8 @@ class Engine:
     # -- events ---------------------------------------------------------------
 
     def _store_events(self, only_commits=False):
+        # Account for all commits before acting on any trouble. They are in the
+        # files as mapped now, and a split only copies what we know of.
         later = []
         for kind, key, piece, files, message in self.store.pop_events():
             t = self.torrents.get(key)
@@ -453,12 +455,13 @@ class Engine:
                 continue
             if kind == "committed":
                 self._committed(t, piece)
-            elif only_commits:
-                later.append((kind, t, piece, files, message))
             else:
-                self._trouble(kind, t, piece, files, message)
-        if later:
+                later.append((kind, t, piece, files, message))
+        if only_commits and later:
             self._later(0, lambda: [self._trouble(*x) for x in later])
+        elif later:
+            for x in later:
+                self._trouble(*x)
 
     def _committed(self, t, piece):
         if t.have[piece]:
@@ -891,9 +894,21 @@ class Engine:
             return
         with self._exclusive():
             for s in done:
-                if s.complete and not self._refuted(s):
+                if s.complete and self._stored(s) and not self._refuted(s):
                     self._finish(s)
             self._save_layout()
+
+    def _stored(self, s):
+        """Does the store agree that every byte was verified? Its word is better than ours."""
+        if RangeSet(self.store.slot_ranges(s.id)).total == s.size:
+            return True
+        log.error("%s: the records don't match what was stored; checking it again", s.path)
+        before = {t: bytes(t.have) for t, _ in self._members(s)}
+        self._recheck(s)
+        for t, have in before.items():
+            if bytes(t.have) != have:
+                self._later(0, lambda t=t: self._reload(t))
+        return False
 
     def _settled(self, s):
         """Has every member checked every piece that lies inside this file?"""
@@ -1128,12 +1143,10 @@ class Engine:
     # -- main loop ----------------------------------------------------------------
 
     @property
-    def waiting_for_metadata(self):
-        return [t for t in self.torrents.values() if not t.meta]
-
-    @property
     def done(self):
-        return (bool(self.torrents) and not self.waiting_for_metadata
+        targets = [t for t in self.torrents.values() if t.target]
+        # (helpers may never get their metadata)
+        return (bool(targets) and all(t.meta for t in targets)
                 and all(s.final for s in self.slots.values() if self._wanted(s)))
 
     def tick(self, wait_ms=200):
@@ -1200,6 +1213,7 @@ class Engine:
         live = self.snapshot()
         live["running"] = False
         self.db.set("live", live)
+        self.last_snapshot = live
         self.session.close()
         self.session = None
         self.db.close()
