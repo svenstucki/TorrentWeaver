@@ -53,7 +53,7 @@ class File(unittest.TestCase):
             load(self.path.parent / "other.toml")
 
     def test_units(self):
-        self.assertEqual([rate_limit(x) for x in (0, 1, 500, 10**9)], [0, 1000, 500_000, 2**31 - 1])
+        self.assertEqual([rate_limit(x) for x in (0, 1, 500, 10**9)], [0, 1024, 512_000, 2**31 - 1])
 
 
 class Limits(SwarmCase):
@@ -118,11 +118,11 @@ class OnTheCommandLine(test_recovery.CommandLine):
         self.config.parent.mkdir(parents=True)
         self.config.write_text("max_download_speed = 400\nmax_upload_speed = 70\n")
         took, out = self.seconds()
-        self.assertGreater(took, 4.5)       # 2000 kB at 400 kB/s
-        self.assertIn("speed limits: upload 70 kB/s, download 400 kB/s", out)
+        self.assertGreater(took, 4.5)       # 2 MB at 400 KiB/s
+        self.assertIn("speed limits: upload 70 KiB/s, download 400 KiB/s", out)
         took, out = self.seconds("--max-down", "0")
         self.assertLess(took, 4)
-        self.assertIn("speed limits: upload 70 kB/s, download unlimited", out)
+        self.assertIn("speed limits: upload 70 KiB/s, download unlimited", out)
         other = self.tmp / "other.toml"
         other.write_text("")
         self.assertNotIn("speed limits", self.seconds("--settings", other)[1])

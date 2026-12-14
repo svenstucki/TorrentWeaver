@@ -8,7 +8,7 @@ import os
 import tomllib
 from pathlib import Path
 
-# 0 means no limit. Speeds are in kB/s, with 1 kB = 1000 bytes.
+# 0 means no limit. Speeds are in KiB/s, with 1 KiB = 1024 bytes.
 DEFAULTS = {
     "max_upload_speed": 0,
     "max_download_speed": 0,
@@ -41,10 +41,10 @@ def load(path=None):
         if name not in DEFAULTS:
             raise SettingsError(f"{path}: unknown setting {name!r}; known are {', '.join(DEFAULTS)}")
         if type(value) is not int or value < 0:
-            raise SettingsError(f"{path}: {name} must be a whole number of kB/s, or 0 for no limit")
+            raise SettingsError(f"{path}: {name} must be a whole number of KiB/s, or 0 for no limit")
     return {**DEFAULTS, **found}
 
 
 def rate_limit(speed):
-    """A speed in kB/s as libtorrent wants it: bytes/s in a 32-bit integer."""
-    return min(speed * 1000, 2**31 - 1)
+    """A speed in KiB/s as libtorrent wants it: bytes/s in a 32-bit integer."""
+    return min(speed * 1024, 2**31 - 1)

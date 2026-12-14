@@ -46,6 +46,10 @@ folder and installs nothing elsewhere. The first build takes one to two minutes.
 the amount that no swarm can supply right now; it keeps looking. If you find
 another torrent with the file, `tw add -c` it to the running download.
 
+You can add targets at any time too, even to a finished download: add the torrent
+without `-c`, then `tw run` again. A target means all of its files; single files can't
+be picked, and a contributor can't be turned into a target later.
+
 Finished files appear under the target torrent's own names. Everything else is in
 `DIR/.torrentweaver`. Existing files are never overwritten.
 
@@ -55,7 +59,7 @@ Finished files appear under the target torrent's own names. Everything else is i
 exists:
 
 ```toml
-# Speed limits in kB/s (1 kB = 1000 bytes). 0, or leaving a line out, means no limit.
+# Speed limits in KiB/s (1 KiB = 1024 bytes). 0, or leaving a line out, means no limit.
 max_upload_speed = 500
 max_download_speed = 5000
 ```
@@ -63,6 +67,11 @@ max_download_speed = 5000
 The limits apply to all peers of one running `tw run` together, including peers on
 your local network. They cover protocol overhead, so files arrive slightly slower. If
 you run several downloads at once, each gets its own limit.
+
+A very low upload limit slows downloads too, because acknowledging received data counts
+as upload. In tests, downloads reached 15 to 30 times the upload limit: 250 to 500 KiB/s
+with a limit of 16. With `--set rate_limit_ip_overhead=false` acknowledgements don't count. The real upload is
+then somewhat above the limit while downloading fast.
 
 `--max-up` and `--max-down` override the file for one run, and `--settings FILE` reads
 another file. A misspelt or invalid setting is an error. Changes take effect at the next

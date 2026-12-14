@@ -111,7 +111,7 @@ def cmd_run(args):
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     if any(speeds.values()):
-        up, down = (f"{speeds[k]} kB/s" if speeds[k] else "unlimited"
+        up, down = (f"{speeds[k]} KiB/s" if speeds[k] else "unlimited"
                     for k in ("max_upload_speed", "max_download_speed"))
         logging.info("speed limits: upload %s, download %s", up, down)
     screen = Screen(live)
@@ -352,10 +352,10 @@ def main(argv=None):
     c.add_argument("--port", type=int, help="listening port (default: 6881)")
     c.add_argument("--settings", metavar="FILE", 
                    help="settings file (default: " + str(default_path()).replace("%", "%%") + ")")
-    c.add_argument("--max-up", type=speed, metavar="KB",
-                   help="upload limit in kB/s, 0 for none; overrides the settings file")
-    c.add_argument("--max-down", type=speed, metavar="KB",
-                   help="download limit in kB/s, 0 for none; overrides the settings file")
+    c.add_argument("--max-up", type=speed, metavar="KIB",
+                   help="upload limit in KiB/s, 0 for none; overrides the settings file")
+    c.add_argument("--max-down", type=speed, metavar="KIB",
+                   help="download limit in KiB/s, 0 for none; overrides the settings file")
     c.add_argument("--no-dht", action="store_true")
     c.add_argument("--recheck", action="store_true", help="hash everything on disk before starting")
     c.add_argument("--stall-after", type=float, default=120, metavar="SECONDS",
