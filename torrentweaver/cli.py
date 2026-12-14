@@ -16,6 +16,7 @@ from .db import Database
 from .matching import CANDIDATE, SAME, SIMILAR, find_pairs
 from .metainfo import Metainfo
 from .ranges import RangeSet
+from .settings import SettingsError, default_path, load as load_settings, rate_limit
 
 
 def size(n):
@@ -24,6 +25,13 @@ def size(n):
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.2f} TiB"
+
+
+def speed(text):
+    value = int(text)
+    if value < 0:
+        raise ValueError
+    return value
 
 
 def percent(part, whole):
@@ -76,15 +84,21 @@ def cmd_run(args):
     if empty:
         raise SystemExit("nothing to download; add a torrent first")
 
-    settings = {}
+    try:
+        speeds = load_settings(args.settings)
+    except SettingsError as e:
+        raise SystemExit(str(e))
+    if args.max_up is not None:
+        speeds["max_upload_speed"] = args.max_up
+    if args.max_down is not None:
+        speeds["max_download_speed"] = args.max_down
+
+    settings = {"upload_rate_limit": rate_limit(speeds["max_upload_speed"]),
+                "download_rate_limit": rate_limit(speeds["max_download_speed"])}
     if args.port:
         settings["listen_interfaces"] = f"0.0.0.0:{args.port},[::]:{args.port}"
     if args.no_dht:
         settings["enable_dht"] = False
-    if args.max_up:
-        settings["upload_rate_limit"] = args.max_up * 1024
-    if args.max_down:
-        settings["download_rate_limit"] = args.max_down * 1024
     for item in args.set:
         name, _, value = item.partition("=")
         if value.lower() in ("true", "false"):
@@ -96,6 +110,10 @@ def cmd_run(args):
     live = sys.stdout.isatty() and not args.verbose
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    if any(speeds.values()):
+        up, down = (f"{speeds[k]} kB/s" if speeds[k] else "unlimited"
+                    for k in ("max_upload_speed", "max_download_speed"))
+        logging.info("speed limits: upload %s, download %s", up, down)
     screen = Screen(live)
     stopping = []
 
@@ -332,8 +350,12 @@ def main(argv=None):
     c.add_argument("dir")
     c.add_argument("--seed", action="store_true", help="keep running and uploading when complete")
     c.add_argument("--port", type=int, help="listening port (default: 6881)")
-    c.add_argument("--max-up", type=int, metavar="KIB", help="upload limit in KiB/s")
-    c.add_argument("--max-down", type=int, metavar="KIB", help="download limit in KiB/s")
+    c.add_argument("--settings", metavar="FILE", 
+                   help="settings file (default: " + str(default_path()).replace("%", "%%") + ")")
+    c.add_argument("--max-up", type=speed, metavar="KB",
+                   help="upload limit in kB/s, 0 for none; overrides the settings file")
+    c.add_argument("--max-down", type=speed, metavar="KB",
+                   help="download limit in kB/s, 0 for none; overrides the settings file")
     c.add_argument("--no-dht", action="store_true")
     c.add_argument("--recheck", action="store_true", help="hash everything on disk before starting")
     c.add_argument("--stall-after", type=float, default=120, metavar="SECONDS",

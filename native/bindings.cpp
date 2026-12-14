@@ -168,6 +168,7 @@ public:
 		if (m_store) p.disk_io_constructor = tw::shared_disk_constructor(m_store);
 		py::gil_scoped_release rel;
 		m_ses = std::make_unique<lt::session>(std::move(p));
+		if (m_store) limit_local_peers();
 	}
 
 	~session() { close(); }
@@ -182,6 +183,18 @@ public:
 			m_ses.reset();
 		}
 		else m_ses.reset();
+	}
+
+	// libtorrent exempts peers on local networks from the rate limits. We
+	// promise a maximum, so they count towards the global limit as well.
+	void limit_local_peers()
+	{
+		lt::ip_filter f = m_ses->get_peer_class_filter();
+		auto const global = std::uint32_t(1) << static_cast<std::uint32_t>(lt::session::global_peer_class_id);
+		auto const ranges = f.export_filter();
+		for (auto const& r : std::get<0>(ranges)) f.add_rule(r.first, r.last, r.flags | global);
+		for (auto const& r : std::get<1>(ranges)) f.add_rule(r.first, r.last, r.flags | global);
+		m_ses->set_peer_class_filter(f);
 	}
 
 	void apply(py::dict const& settings)

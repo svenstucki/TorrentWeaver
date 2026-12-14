@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 from torrentweaver import _native
 from torrentweaver.db import Database
@@ -61,7 +62,7 @@ class Recovery(SwarmCase):
     def test_killed_again_and_again(self):
         movie, root, seeds = self.two(size=12_000_000)
         rnd = random.Random(4)
-        settings = {**LOCAL, "download_rate_limit": 900_000, "min_reconnect_time": 1}
+        settings = {**LOCAL, "download_rate_limit": 3_000_000, "min_reconnect_time": 1}
         cmd = [sys.executable, "-m", "tests.crashme", str(root),
                json.dumps([(k, s.listen_port()) for k, s in seeds]), json.dumps(settings)]
         history, finished = [], False
@@ -69,7 +70,8 @@ class Recovery(SwarmCase):
             p = subprocess.Popen(cmd, cwd=PROJECT, stdout=subprocess.PIPE, text=True)
             self.assertEqual(p.stdout.readline(), "started\n")
             try:
-                p.wait(rnd.uniform(0.1, 1.6))
+                # with a rate limit, libtorrent takes up to 2 s to get going
+                p.wait(rnd.uniform(0.5, 3.5))
                 finished = True
             except subprocess.TimeoutExpired:
                 p.send_signal(signal.SIGKILL)
@@ -223,6 +225,14 @@ class Tracker:
 
 class CommandLine(SwarmCase):
     LOCAL_ARGS = [x for k, v in LOCAL.items() for x in ("--set", f"{k}={v}")]
+
+    def setUp(self):
+        super().setUp()
+        # keep the settings of whoever runs the tests out of them
+        self.config = self.tmp / "config/torrentweaver/settings.toml"
+        env = mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(self.tmp / "config"))
+        env.start()
+        self.addCleanup(env.stop)
 
     def tw(self, *args, code=0):
         r = subprocess.run([str(PROJECT / "tw"), *map(str, args)], cwd=self.tmp,

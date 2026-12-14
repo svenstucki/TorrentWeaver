@@ -49,7 +49,28 @@ another torrent with the file, `tw add -c` it to the running download.
 Finished files appear under the target torrent's own names. Everything else is in
 `DIR/.torrentweaver`. Existing files are never overwritten.
 
-Useful options of `run`: `--seed` keeps uploading afterwards, `--recheck` hashes
+### Settings
+
+`tw run` reads `~/.config/torrentweaver/settings.toml` when it starts, if the file
+exists:
+
+```toml
+# Speed limits in kB/s (1 kB = 1000 bytes). 0, or leaving a line out, means no limit.
+max_upload_speed = 500
+max_download_speed = 5000
+```
+
+The limits apply to all peers of one running `tw run` together, including peers on
+your local network. They cover protocol overhead, so files arrive slightly slower. If
+you run several downloads at once, each gets its own limit.
+
+`--max-up` and `--max-down` override the file for one run, and `--settings FILE` reads
+another file. A misspelt or invalid setting is an error. Changes take effect at the next
+`tw run`.
+
+### Other options
+
+`--seed` keeps uploading afterwards, `--recheck` hashes
 everything on disk first, `--stall-after` sets how long a silent swarm gets before
 another is tried, and `--set NAME=VALUE` passes any libtorrent setting (for example
 `--set outgoing_interfaces=tun0`).
