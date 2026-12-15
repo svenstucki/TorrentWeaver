@@ -44,7 +44,13 @@ folder and installs nothing elsewhere. The first build takes one to two minutes.
 | `tw clean DIR` | Delete the working data when you are done. |
 
 `tw run` can stay up for weeks. "Not held by any connected peer" in its status is
-the amount that no swarm can supply right now; it keeps looking. If you find
+the amount that no swarm can supply right now; it keeps looking. The time left is
+for the rest, at the current speed. Per torrent, `pieces` is how much of it we have, and
+`swarm` how much of what we still need from it the connected peers hold: pieces
+with bytes of wanted files that we still lack. A file that is only a weak candidate,
+or similar, counts for the bytes that no better source holds. `-` means we need
+nothing from it. `total sent` is what we uploaded of it, in all runs together,
+without protocol overhead. If you find
 another torrent with the file, `tw add -c` it to the running download. To add several
 over time, keep `tw add -i` open in a second window and paste paths or magnet links.
 
@@ -67,6 +73,9 @@ max_download_speed = 5000
 
 # false: protocol overhead doesn't count towards the limits.
 rate_limit_ip_overhead = false
+
+# Upload for all torrents together whose connected peers have nothing we need.
+unhelpful_upload_speed = 1
 ```
 
 The limits apply to all peers of one running `tw run` together, including peers on
@@ -77,6 +86,12 @@ By default they cover protocol overhead. A very low upload limit then slows down
 too, because acknowledging received data counts as upload: in tests, downloads reached
 15 to 30 times the upload limit. With `rate_limit_ip_overhead = false` they are not
 held back, and the real upload is somewhat above the limit while downloading fast.
+
+Peers mostly give to those who give to them. With `unhelpful_upload_speed`, torrents
+whose connected peers hold nothing we still need (`swarm` is 0% or `-` in the status)
+share that upload limit, and the rest of `max_upload_speed` goes to the swarms that
+give. A torrent leaves the group as soon as a peer has something for us. Other
+programs on the same computer are exempt here too.
 
 `--max-up` and `--max-down` override the file for one run, and `--settings FILE` reads
 another file. A misspelt or invalid setting is an error. Changes take effect at the next
@@ -148,7 +163,8 @@ are checked at the next start.
 
 ### What "complete" means
 
-`tw status -f` shows the evidence for each finished file:
+The log line of each finished file names the evidence, and so does
+`tw status --json`:
 
 - `whole-file v2 hash of X`: the entire file matches the hash in torrent X.
 - `every piece of X`: every piece of X that touches the file passed.

@@ -120,6 +120,64 @@ class Complementary(SwarmCase):
         return "magnet:?" + "&".join(xt)
 
 
+class Status(SwarmCase):
+    def test_what_the_swarm_holds(self):
+        """Only pieces with bytes we still need count."""
+        data, content = self.torrent({"A/a": noise(256 * KiB, 1), "A/b": noise(256 * KiB, 2)}, 64 * KiB)
+        # a helper with a copy of a, and a file we don't want
+        other, other_content = self.torrent({"B/a": noise(256 * KiB, 1), "B/c": noise(200 * KiB, 3)}, 64 * KiB)
+        # one peer holds all of a and half of b, the other a's first piece
+        first, held = self.seed(data, content, {"A/b": [(128 * KiB, 256 * KiB)]})
+        second, _ = self.seed(data, content, {"A/a": [(64 * KiB, 256 * KiB)], "A/b": [(0, 256 * KiB)]})
+        unrelated, _ = self.seed(other, other_content)
+        self.assertEqual(held, 6)
+        root = self.job()
+        key = self.add(root, data)
+        helper = self.add(root, other, role="contributor")
+        e = self.start(root)
+        e.session.apply_settings({"download_rate_limit": 20_000})
+        self.connect(key, first, second)
+        self.connect(helper, unrelated)
+
+        def column(k):
+            t = next(t for t in e.snapshot()["torrents"] if t["id"] == k)
+            return t["needed"], t["swarm"], t["have"], t["peers"]
+
+        # nobody holds b's second half; whatever we have isn't needed any more
+        self.assertTrue(self.run_until(lambda: column(key)[3] == 2 and column(key)[:2] == (
+            8 - column(key)[2], 6 - column(key)[2]), 10), column(key))
+        self.assertTrue(self.run_until(lambda: column(helper)[3] == 1 and column(helper)[0], 10), column(helper))
+        needed, swarm, _, _ = column(helper)
+        self.assertLessEqual(needed, 4)     # pieces of B/a only, although its peer has all 8
+        self.assertEqual(swarm, needed)
+        e.session.apply_settings({"download_rate_limit": 0})
+        self.assertTrue(self.run_until(lambda: (root / "A/a").exists(), 20))
+        self.assertTrue(self.run_until(lambda: column(helper)[:2] == (0, None), 5), column(helper))
+
+    def test_weak_candidate(self):
+        """A file that may be the same counts for the bytes nobody else has."""
+        data = noise(256 * KiB, 1)
+        t1, c1 = self.torrent({"A/a.bin": data, "A/b.bin": noise(100 * KiB, 2)}, 64 * KiB)
+        # (other piece sizes, so that the torrents' hashes can't prove anything)
+        t2, c2 = self.torrent({"B/qqqq.dat": data, "B/c.dat": noise(300 * KiB, 3)}, 32 * KiB)
+        s1, _ = self.seed(t1, c1, {"A/a.bin": [(192 * KiB, 256 * KiB)]})
+        s2, _ = self.seed(t2, c2)
+        root = self.job()
+        k1, k2 = self.add(root, t1), self.add(root, t2, role="contributor")
+        e = self.start(root)
+        e.session.apply_settings({"download_rate_limit": 20_000})
+        self.connect(k1, s1)
+        self.connect(k2, s2)
+        pair = next(iter(e.pairs.values()))
+        self.assertFalse(pair.linked)
+        self.assertTrue(pair.usable)
+
+        def column():
+            t = next(t for t in e.snapshot()["torrents"] if t["id"] == k2)
+            return t["needed"], t["swarm"]
+        # its last two pieces, and nothing of c.dat
+        self.assertTrue(self.run_until(lambda: column() == (2, 2), 10), column())
+
 class Versions(Complementary):
     test_neither_swarm_is_enough = None
 

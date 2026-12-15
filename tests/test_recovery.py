@@ -377,6 +377,7 @@ class CommandLine(SwarmCase):
 
         out = self.tw("status", "dl", "--files")
         self.assertIn("100%", out)
+        self.assertIn("total sent in all runs: ", out)      # two torrents
         self.assertIn("Film/film.mkv", out)
         self.assertEqual(len(json.loads(self.tw("status", "dl", "--json"))["files"]), 2)
         self.assertIn("same", self.tw("matches", "dl"))

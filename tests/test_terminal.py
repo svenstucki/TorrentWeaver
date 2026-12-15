@@ -12,7 +12,7 @@ import termios
 import time
 import unittest
 
-from torrentweaver.cli import cells, fit, report, sources_in
+from torrentweaver.cli import cells, fit, render, report, sources_in, summary, total_sent
 from torrentweaver.db import Database
 from torrentweaver.engine import STATE_DIR
 from torrentweaver.metainfo import Metainfo
@@ -85,10 +85,11 @@ class Terminal:
             self.read(0.01)
 
     def close(self):
+        # first the terminal: an exiting program on macOS waits until its output was read
+        os.close(self.fd)
         if self.code is None:
             os.kill(self.pid, signal.SIGKILL)
             os.waitpid(self.pid, 0)
-        os.close(self.fd)
 
 
 class OnATerminal(test_recovery.CommandLine):
@@ -129,7 +130,8 @@ class OnATerminal(test_recovery.CommandLine):
     def test_run_until_stopped(self):
         self.swarm()
         self.tw("add", "-c", "dl", "two.torrent", "--tracker", self.tracker.url)
-        t = self.terminal("run", "dl", "--max-down", 200, *self.LOCAL_ARGS)
+        # (asking only seconds ahead, so the small file comes well before the film)
+        t = self.terminal("run", "dl", "--max-down", 200, *self.LOCAL_ARGS, "--set", "request_queue_time=3")
         t.read(30, until="finished Film/info.txt")
         t.read(3)
         self.check_display(t.text, "1/2 files")
@@ -240,6 +242,45 @@ class Pieces(unittest.TestCase):
         self.assertEqual(fit("a\x1b[2Jb\nc", 20), "a?[2Jb c")
         for n in range(1, 12):
             self.assertLessEqual(sum(map(cells, fit("e\u0301日x本e\u0301語", n))), n)
+
+    def snap(self, **kw):
+        t = {"name": "m", "role": "target", "pieces": 100, "have": 40, "stalled": False, "error": "",
+             "downloaded": 0, "uploaded": 0, "down": 0, "up": 0, "peers": 1, "seeds": 0,
+             "needed": 60, "swarm": 45}
+        t.update(kw.pop("torrent", {}))
+        snap = {"wanted": 1000 * 1024 * 1024, "verified": 400 * 1024 * 1024, "files": 4, "files_done": 1,
+                "unsourced": 0, "torrents": [t]}
+        snap.update(kw)
+        return snap
+
+    def test_time_left(self):
+        mib = 1024 * 1024
+        self.assertEqual(summary(self.snap(torrents=[])), "40.0% of 1000.0 MiB, 1/4 files, 0 B/s")
+        fast = self.snap(torrent={"down": 2 * mib})
+        self.assertEqual(summary(fast), "40.0% of 1000.0 MiB, 1/4 files, 2.0 MiB/s, 5 min left")
+        part = self.snap(torrent={"down": 2 * mib}, unsourced=480 * mib)
+        self.assertEqual(summary(part), "40.0% of 1000.0 MiB, 1/4 files, 2.0 MiB/s, "
+                                        "480.0 MiB not held by any connected peer, the rest in 1 min")
+        # a run that ended has no speed
+        self.assertEqual(summary(fast, live=False), "40.0% of 1000.0 MiB, 1/4 files")
+        done = self.snap(torrent={"down": 2 * mib}, verified=1000 * mib, files_done=4)
+        self.assertEqual(summary(done), "100% of 1000.0 MiB, 4/4 files")
+
+    def test_swarm_column(self):
+        header, line = list(render(self.snap()))[1:]
+        self.assertEqual(header.split()[:7], ["pieces", "swarm", "download", "upload", "total", "sent", "peers"])
+        self.assertEqual(line.split()[:3], ["40.0%", "75.0%", "0"])
+        nothing = list(render(self.snap(torrent={"needed": 0, "swarm": None})))[2]
+        self.assertEqual(nothing.split()[:3], ["40.0%", "-", "0"])
+
+    def test_total_sent(self):
+        snap = self.snap(torrent={"uploaded_ever": 3 * 1024 * 1024})
+        self.assertEqual(list(render(snap))[2].split()[6:8], ["3.0", "MiB"])
+        self.assertIsNone(total_sent(snap))     # the column says it all
+        snap["torrents"].append({**snap["torrents"][0], "uploaded_ever": 1024 * 1024})
+        self.assertEqual(total_sent(snap), "total sent in all runs: 4.0 MiB")
+        # only tw status has it: it would be one more line in the live display
+        self.assertNotIn("total sent in all runs", "\n".join(render(snap)))
 
     def test_report_without_a_file_list(self):
         t = {"name": "m", "role": "target", "pieces": 0, "have": 0, "stalled": False, "error": "",

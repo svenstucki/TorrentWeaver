@@ -34,6 +34,8 @@ class File(unittest.TestCase):
         self.assertEqual(load(), {**DEFAULTS, "rate_limit_ip_overhead": False})
         self.path.write_bytes(b"\xef\xbb\xbfmax_download_speed = 1_000\r\n")
         self.assertEqual(load()["max_download_speed"], 1000)
+        self.path.write_text("unhelpful_upload_speed = 2")
+        self.assertEqual(load(), {**DEFAULTS, "unhelpful_upload_speed": 2})
         self.path.write_text("")
         self.assertEqual(load(), DEFAULTS)
 
@@ -95,10 +97,114 @@ class Limits(SwarmCase):
         self.assertGreaterEqual(leech.status(1)["downloaded"], self.SIZE)
         return self.SIZE / (time.monotonic() - began)
 
+    def test_total_sent_survives_restarts(self):
+        self.download()
+        self.upload(0)
+        e = self.engine
+        # (libtorrent adds to the total once a second)
+        self.assertTrue(self.run_until(lambda: e.snapshot()["torrents"][0]["uploaded_ever"] >= self.SIZE, 5))
+        root = e.root
+        for _ in range(2):      # the second time from what a run without uploads saved
+            self.stop()
+            e = self.start(root)
+
+            def sent():
+                return e.snapshot()["torrents"][0]["uploaded_ever"]
+            self.assertTrue(self.run_until(lambda: sent() >= self.SIZE, 5), sent())
+            self.assertLess(sent(), 2 * self.SIZE)
+
     def test_this_computer_is_exempt(self):
         with mock.patch.object(self, "limit_loopback", False):
             self.assertGreater(self.download(download_rate_limit=500_000), 2_000_000)
             self.assertGreater(self.upload(500_000), 2_000_000)
+
+    def serve(self, **kw):
+        """Bytes sent in 3 seconds to a peer that has nothing for us, while
+        another peer gives, and to a new one after the giving peer left."""
+        s, _ = self.seed(self.data, self.content)
+        root = self.job()
+        key = self.add(root, self.data)
+        e = self.start(root, **kw)
+        e.session.apply_settings({"download_rate_limit": 300_000})
+        self.connect(key, s)
+
+        def leech():
+            self.count += 1
+            place = self.tmp / f"leech{self.count}"
+            place.mkdir()
+            session = _native.Session(LOCAL)
+            self.seeds.append(session)
+            session.add(1, data=self.data, save_path=str(place))
+            session.connect_peer(1, "127.0.0.1", e.session.listen_port())
+            return session
+
+        def sent(seconds):
+            before = e.session.status(key)["uploaded"]
+            end = time.monotonic() + seconds
+            self.run_until(lambda: time.monotonic() > end, seconds + 1)
+            return e.session.status(key)["uploaded"] - before
+        first = leech()
+        self.run_until(lambda: e.session.status(key)["uploaded"] > 0, 5)
+        while_giving = sent(3)
+        first.close()
+        s.close()
+        sent(1)
+        leech()
+        return while_giving, sent(3)
+
+    def test_unhelpful_swarms_get_little_upload(self):
+        giving, after = self.serve(unhelpful_upload=1024)
+        self.assertGreater(giving, 100_000)
+        self.assertLess(after, 20_000)          # 1 KiB/s, and a block that was on its way
+
+    def test_unhelpful_swarms_unlimited_by_default(self):
+        giving, after = self.serve()
+        self.assertGreater(after, 500_000)
+
+    def test_unhelpful_limit_spares_this_computer(self):
+        giving, after = self.serve(unhelpful_upload=1024, limit_loopback=False)
+        self.assertGreater(after, 500_000)
+
+    def test_unhelpful_swarms_share_one_limit(self):
+        limit = 32 * KiB
+        torrents = [self.torrent({f"{n}/a": noise(self.SIZE, 10 + n), f"{n}/b": b"x"}, 64 * KiB) for n in (1, 2)]
+        seeds = [self.seed(*t)[0] for t in torrents]
+        root = self.job()
+        keys = [self.add(root, t[0]) for t in torrents]
+        e = self.start(root, unhelpful_upload=limit)
+        for key, s in zip(keys, seeds):
+            self.connect(key, s)
+        self.assertTrue(self.run_until(lambda: e.done, 20))
+        for s in seeds:
+            s.close()
+
+        def leech(n):
+            place = self.tmp / f"leech{n}"
+            place.mkdir()
+            session = _native.Session(LOCAL)
+            self.seeds.append(session)
+            session.add(1, data=torrents[n][0], save_path=str(place))
+            session.connect_peer(1, "127.0.0.1", e.session.listen_port())
+
+        def sent(seconds):
+            before = [e.session.status(k)["uploaded"] for k in keys]
+            end = time.monotonic() + seconds
+            self.run_until(lambda: time.monotonic() > end, seconds + 1)
+            return [e.session.status(k)["uploaded"] - b for k, b in zip(keys, before)]
+        self.run_until(lambda: False, 1)
+        # one torrent gets all of it, not a share
+        leech(0)
+        sent(1)
+        alone = sent(4)
+        self.assertGreater(alone[0], 0.6 * 4 * limit, alone)
+        self.assertLess(alone[0], 1.5 * 4 * limit, alone)
+        # two get it together
+        leech(1)
+        sent(1)
+        both = sent(4)
+        self.assertGreater(min(both), 0, both)
+        self.assertGreater(sum(both), 0.6 * 4 * limit, both)
+        self.assertLess(sum(both), 1.5 * 4 * limit, both)
 
     def test_low_upload_limit_does_not_hold_back_downloads(self):
         """Requests wait behind the data that we send to the same peer."""

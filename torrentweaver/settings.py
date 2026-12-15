@@ -14,6 +14,8 @@ DEFAULTS = {
     "max_download_speed": 0,
     # whether acknowledging received data counts as upload, and the like
     "rate_limit_ip_overhead": True,
+    # upload for all torrents together whose connected peers have nothing we need
+    "unhelpful_upload_speed": 0,
 }
 
 

@@ -246,6 +246,8 @@ public:
 					if (std::find(r.url_seeds.begin(), r.url_seeds.end(), u) == r.url_seeds.end())
 						r.url_seeds.push_back(u);
 				if (!r.info_hashes.has_v1() && !r.info_hashes.has_v2()) r.info_hashes = p.info_hashes;
+				// the engine sets limits afresh every time
+				r.upload_limit = r.download_limit = -1;
 				p = std::move(r);
 			}
 		}
@@ -324,6 +326,24 @@ public:
 		if (m_store) tw::refresh_peers(ses().get_context(), handle(key));
 	}
 
+	// bytes per second for this torrent alone; 0 for none
+	// A limit that several torrents can share. Bytes per second; 0 for none.
+	int create_peer_class(std::string const& name, int const upload, int const download)
+	{
+		auto const c = ses().create_peer_class(name.c_str());
+		auto info = ses().get_peer_class(c);
+		info.upload_limit = upload;
+		info.download_limit = download;
+		ses().set_peer_class(c, info);
+		return static_cast<int>(static_cast<std::uint32_t>(c));
+	}
+	void join_peer_class(int const key, int const c, bool const join)
+	{
+		lt::peer_class_t const pc{static_cast<std::uint32_t>(c)};
+		if (join) handle(key).add_peer_class(pc);
+		else handle(key).remove_peer_class(pc);
+	}
+
 	std::vector<int> piece_availability(int const key)
 	{
 		std::vector<int> v;
@@ -391,7 +411,6 @@ public:
 		handle(key).clear_error();
 		handle(key).resume();
 	}
-	void set_upload_limit(int const key, int const bytes) { handle(key).set_upload_limit(bytes); }
 	void recheck(int const key) { handle(key).force_recheck(); }
 
 	void save_resume(int const key)
@@ -423,6 +442,9 @@ public:
 		d["upload_rate"] = s.upload_payload_rate;
 		d["downloaded"] = s.total_payload_download;
 		d["uploaded"] = s.total_payload_upload;
+		// data only, like the two above, but over every run: it is in the resume data
+		d["uploaded_ever"] = s.all_time_upload;
+		d["downloaded_ever"] = s.all_time_download;
 		d["failed_bytes"] = s.total_failed_bytes;
 		d["redundant_bytes"] = s.total_redundant_bytes;
 		d["num_pieces_have"] = s.num_pieces;
@@ -596,6 +618,8 @@ PYBIND11_MODULE(_native, m)
 		.def("borrow", &session::borrow, release_gil())
 		.def("set_piece_priorities", &session::set_piece_priorities, release_gil())
 		.def("piece_availability", &session::piece_availability, release_gil())
+		.def("create_peer_class", &session::create_peer_class, release_gil(), "name"_a, "upload"_a, "download"_a = 0)
+		.def("join_peer_class", &session::join_peer_class, release_gil(), "key"_a, "peer_class"_a, "join"_a)
 		.def("partial_pieces", &session::partial_pieces, release_gil())
 		.def("info_section", [](session& s, int key) -> py::object {
 				std::optional<std::string> r;
@@ -615,7 +639,6 @@ PYBIND11_MODULE(_native, m)
 		.def("add_tracker", &session::add_tracker, release_gil())
 		.def("reannounce", &session::reannounce, release_gil())
 		.def("clear_error", &session::clear_error, release_gil())
-		.def("set_upload_limit", &session::set_upload_limit, release_gil())
 		.def("recheck", &session::recheck, release_gil())
 		.def("save_resume", &session::save_resume, release_gil())
 		.def("status", &session::status)

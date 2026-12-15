@@ -202,6 +202,9 @@ def cmd_run(args):
         logging.info("speed limits: upload %s, download %s%s",
                      *(f"{x} KiB/s" if x else "unlimited" for x in speeds),
                      "" if settings["rate_limit_ip_overhead"] else ", without protocol overhead")
+    if ours["unhelpful_upload_speed"]:
+        logging.info("torrents whose peers have nothing we need: upload %d KiB/s together",
+                     ours["unhelpful_upload_speed"])
     allow_open_files()
     stopping = []
 
@@ -214,7 +217,8 @@ def cmd_run(args):
 
     try:
         engine = Engine(args.dir, settings, stall_after=args.stall_after, peers=args.peer,
-                        limit_loopback=args.limit_loopback)
+                        limit_loopback=args.limit_loopback,
+                        unhelpful_upload=rate_limit(ours["unhelpful_upload_speed"]))
     except (BlockingIOError, KeyError, TypeError, RuntimeError) as e:
         raise SystemExit(str(e.args[0] if e.args else e))
     try:
@@ -326,14 +330,22 @@ def fit(text, width):
     return out + "…"
 
 
-def summary(snap):
+def summary(snap, live=True):
+    """One line about the whole download. Live, with the speed and the time left."""
     if not snap["files"]:
         return "no file list yet"
     left = snap["wanted"] - snap["verified"]
     text = (f"{percent(snap['verified'], snap['wanted'])} of {size(snap['wanted'])}, "
             f"{snap['files_done']}/{snap['files']} files")
+    rate = sum(t["down"] for t in snap["torrents"]) if live else 0
+    if live and left:
+        text += f", {size(rate)}/s"
+    reachable = left - snap["unsourced"] if left else 0
     if left and snap["unsourced"]:
         text += f", {size(snap['unsourced'])} not held by any connected peer"
+    if reachable > 0 and rate >= 1024:
+        eta = duration(reachable / rate)
+        text += f", the rest in {eta}" if snap["unsourced"] else f", {eta} left"
     return text
 
 
@@ -349,12 +361,26 @@ def row(t, *columns):
     return "  ".join([f"{done:>6}", *columns, role, note + t["name"]])
 
 
-def render(snap):
-    yield summary(snap)
-    yield f"{'pieces':>6}  {'download':>12}  {'upload':>12}  peers  seeds  role    torrent"
+def in_swarm(t):
+    """How much of what we still need from a torrent its connected peers hold."""
+    if t.get("swarm") is None:
+        return f"{'-':>6}"
+    return f"{percent(t['swarm'], t['needed']):>6}"
+
+
+def render(snap, live=True):
+    yield summary(snap, live)
+    yield (f"{'pieces':>6}  {'swarm':>6}  {'download':>12}  {'upload':>12}  {'total sent':>10}"
+           "  peers  seeds  role    torrent")
     for t in snap["torrents"]:
-        yield row(t, f"{size(t['down']) + '/s':>12}", f"{size(t['up']) + '/s':>12}",
-                  f"{t['peers']:>5}", f"{t['seeds']:>5}")
+        yield row(t, in_swarm(t), f"{size(t['down']) + '/s':>12}", f"{size(t['up']) + '/s':>12}",
+                  f"{size(t.get('uploaded_ever', 0)):>10}", f"{t['peers']:>5}", f"{t['seeds']:>5}")
+
+
+def total_sent(snap):
+    """For tw status, below the table."""
+    if len(snap["torrents"]) > 1:
+        return f"total sent in all runs: {size(sum(t.get('uploaded_ever', 0) for t in snap['torrents']))}"
 
 
 def duration(seconds):
@@ -367,7 +393,7 @@ def duration(seconds):
 
 def report(snap, done, root, seconds):
     """What to say when a run ends."""
-    yield ("complete: " if done else "stopped at " if snap["files"] else "stopped; ") + summary(snap)
+    yield ("complete: " if done else "stopped at " if snap["files"] else "stopped; ") + summary(snap, live=False)
     yield (f"received {size(sum(t['downloaded'] for t in snap['torrents']))} and "
            f"sent {size(sum(t['uploaded'] for t in snap['torrents']))} in {duration(seconds)}")
     yield ""
@@ -395,19 +421,20 @@ def cmd_status(args):
                           "other": [dict(r) for r in waiting]}, indent=2))
         return
     if snap:
-        age = "" if is_running(snap) else f" (not running; last seen {time.ctime(snap['time'])})"
-        for i, line in enumerate(render(snap)):
+        running = is_running(snap)
+        age = "" if running else f" (not running; last seen {time.ctime(snap['time'])})"
+        lines = list(render(snap, live=running)) + [x for x in [total_sent(snap)] if x]
+        for i, line in enumerate(lines):
             line += age if i == 0 else ""
             print(fit(line, shutil.get_terminal_size().columns) if sys.stdout.isatty() else printable(line))
     for r in waiting:
         print(f"  {r['label'][:60]}: {r['state']} {r['message']}")
     if args.files:
         print()
-        for f in slots:
+        # finished first, then the most complete
+        for f in sorted(slots, key=lambda f: (not f["final"], -(f["verified"] / f["size"] if f["size"] else 1))):
             line = f"{percent(f['verified'], f['size']):>6}  {size(f['size']):>10}  {f['path']}"
-            if f["final"]:
-                line += f"  [{f['proof']}]"
-            elif f["missing"]:
+            if f["missing"] and not f["final"]:
                 line += f"  missing {len(f['missing'])} range(s)"
             print(line)
             if args.ranges and not f["final"]:

@@ -1,0 +1,15 @@
+Exempt peers from a torrent's limits where the global limits don't apply.
+
+--- a/src/peer_connection.cpp
++++ b/src/peer_connection.cpp
+@@ -5844,7 +5844,9 @@
+ 
+ 		c += m_ses.copy_pertinent_channels(*this, channel
+ 			, channels.subspan(c).data(), max_channels - c);
+-		if (t)
++		// A torrent's own limits apply where the session's do: TorrentWeaver
++		// takes other programs on this computer out of the global class.
++		if (t && has_class(peer_class_t{0}))
+ 		{
+ 			c += m_ses.copy_pertinent_channels(*t, channel
+ 				, channels.subspan(c).data(), max_channels - c);

@@ -1,0 +1,88 @@
+Let several torrents share one peer class, and so one limit.
+
+--- a/include/libtorrent/torrent_handle.hpp
++++ b/include/libtorrent/torrent_handle.hpp
+@@ -48,6 +48,7 @@
+ #include "libtorrent/pex_flags.hpp"
+ #include "libtorrent/client_data.hpp"
+ #include "libtorrent/address.hpp" // for address_v4 and address_v6
++#include "libtorrent/peer_class.hpp"
+ 
+ namespace libtorrent {
+ namespace aux {
+@@ -1291,6 +1292,12 @@
+ 		//
+ 		// Local peers are not rate limited by default. see peer-classes_.
+ 		void set_upload_limit(int limit) const;
++
++		// Puts the torrent's peers into a peer class from
++		// session::create_peer_class(), or takes them out again. Several
++		// torrents in one class share its limits. (A TorrentWeaver addition.)
++		void add_peer_class(peer_class_t c) const;
++		void remove_peer_class(peer_class_t c) const;
+ 		int upload_limit() const;
+ 		void set_download_limit(int limit) const;
+ 		int download_limit() const;
+--- a/src/torrent_handle.cpp
++++ b/src/torrent_handle.cpp
+@@ -601,6 +601,16 @@
+ 	{
+ 		TORRENT_ASSERT_PRECOND(limit >= -1);
+ 		async_call(&aux::torrent::set_upload_limit, limit);
++	}
++
++	void torrent_handle::add_peer_class(peer_class_t const c) const
++	{
++		async_call(&aux::torrent::add_peer_class, c);
++	}
++
++	void torrent_handle::remove_peer_class(peer_class_t const c) const
++	{
++		async_call(&aux::torrent::remove_peer_class, c);
+ 	}
+ 
+ 	int torrent_handle::upload_limit() const
+--- a/include/libtorrent/aux_/torrent.hpp
++++ b/include/libtorrent/aux_/torrent.hpp
+@@ -718,6 +718,8 @@
+ 		// BANDWIDTH MANAGEMENT
+ 
+ 		void set_upload_limit(int limit);
++		void add_peer_class(peer_class_t c);
++		void remove_peer_class(peer_class_t c);
+ 		int upload_limit() const;
+ 		void set_download_limit(int limit);
+ 		int download_limit() const;
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -5467,6 +5467,8 @@
+ 			m_ses.peer_classes().decref(m_peer_class);
+ 			m_peer_class = peer_class_t{0};
+ 		}
++		// and those of add_peer_class()
++		while (num_classes() > 0) remove_class(m_ses.peer_classes(), class_at(0));
+ 
+ 		m_inactivity_timer.cancel();
+ 
+@@ -9944,6 +9946,21 @@
+ 			set_need_save_resume(torrent_handle::if_config_changed);
+ 	}
+ 
++	void torrent::add_peer_class(peer_class_t const c)
++	{
++		TORRENT_ASSERT(is_single_thread());
++		if (m_abort || m_ses.peer_classes().at(c) == nullptr) return;
++		add_class(m_ses.peer_classes(), c);
++	}
++
++	void torrent::remove_peer_class(peer_class_t const c)
++	{
++		TORRENT_ASSERT(is_single_thread());
++		// not the torrent's own class, whose limits are set_upload_limit's
++		if (c == m_peer_class) return;
++		remove_class(m_ses.peer_classes(), c);
++	}
++
+ 	void torrent::set_upload_limit(int const limit)
+ 	{
+ 		set_limit_impl(limit, peer_connection::upload_channel);

@@ -99,6 +99,8 @@ class Torrent:
         self.downloaded = -1
         self.progress_at = 0.0
         self.sourced = False        # chosen pieces that a connected peer has
+        self.swarm = None           # (pieces we need from it, how many connected peers hold)
+        self.unhelpful = False      # in the peer class of torrents that get little upload
         self.stalled_until = 0.0
         self.piece_watch = {}       # piece -> (blocks done, since)
         self.stalled_pieces = {}    # piece -> until
@@ -135,7 +137,8 @@ class Slot:
 
 class Engine:
     def __init__(self, root, settings=None, *, plan_interval=1.0, stall_after=120.0,
-                 stall_retry=600.0, checkpoint_interval=60.0, peers=(), limit_loopback=False):
+                 stall_retry=600.0, checkpoint_interval=60.0, peers=(), limit_loopback=False,
+                 unhelpful_upload=0):
         self.root = Path(root).resolve()
         self.state_dir = self.root / STATE_DIR
         self.db = Database(self.state_dir / "state.db")
@@ -169,6 +172,9 @@ class Engine:
         self.session = None
         self._load()
         self.session = _native.Session({**SETTINGS, **(settings or {})}, self.store, limit_loopback)
+        # one upload limit for all torrents whose peers have nothing we need
+        self.unhelpful_class = self.session.create_peer_class("unhelpful", unhelpful_upload) \
+            if unhelpful_upload else None
         for t in list(self.torrents.values()):
             if t.meta and not t.slots:
                 self._set_up(t)     # the last run stopped before getting to it
@@ -1014,6 +1020,7 @@ class Engine:
         st = t.status = session.status(t.key)
         partial = session.partial_pieces(t.key)
         self._watch(t, st, partial, now)
+        availability = session.piece_availability(t.key)
 
         def covered(piece):
             return sum(b - a for f, off, n in t.meta.segments(piece)
@@ -1023,7 +1030,7 @@ class Engine:
         for p in t.checked:
             have[p] = 1
         return Source(
-            t.key, t.meta, have, session.piece_availability(t.key), partial, covered,
+            t.key, t.meta, have, availability, partial, covered,
             peers=st["peers"] * 10 + min(st["known_peers"], 1000), web_seeds=st["web_seeds"],
             rate=st["download_rate"], stalled=now < t.stalled_until,
             stalled_pieces=frozenset(p for p, until in t.stalled_pieces.items() if now < until))
@@ -1084,6 +1091,9 @@ class Engine:
                 extra += self._long_shots(slots, gaps, sources)
         if extra:
             plan.add(extra)
+        self._count_swarms(sources, wants + extra)
+        if self.unhelpful_class is not None:
+            self._limit_uploads()
 
         picks = plan.finish()
         for key, src in sources.items():
@@ -1106,6 +1116,32 @@ class Engine:
                         self._borrow(t, p)
         self.plan_cost = time.monotonic() - began
         self.plan_at = time.monotonic() + max(self.plan_interval, 5 * self.plan_cost)
+
+    def _count_swarms(self, sources, wants):
+        """Per torrent, the pieces with bytes we may ask it for, and how many
+        of those its connected peers hold. Candidates and similar files count
+        for the bytes they are asked for."""
+        needed = {}
+        for want in wants:
+            for src, f in want.members:
+                pieces = needed.setdefault(src.key, set())
+                for a, b in want.missing:
+                    pieces.update(p for p in src.meta.pieces(f, a, b) if not src.have[p])
+        for key, src in sources.items():
+            pieces = needed.get(key)
+            # (libtorrent keeps no count for a torrent that is complete)
+            known = pieces and len(src.availability) == src.meta.num_pieces
+            self.torrents[key].swarm = (len(pieces), sum(1 for p in pieces if src.availability[p])) \
+                if known else None
+
+    def _limit_uploads(self):
+        """Torrents whose connected peers have nothing we need share one small
+        upload limit: upload is what makes peers give, and these have nothing."""
+        for t in self.torrents.values():
+            unhelpful = bool(t.meta) and not (t.swarm and t.swarm[1])
+            if unhelpful != t.unhelpful:
+                self.session.join_peer_class(t.key, self.unhelpful_class, unhelpful)
+                t.unhelpful = unhelpful
 
     def _long_shots(self, slots, gaps, sources):
         out = []
@@ -1233,9 +1269,13 @@ class Engine:
                 "id": t.key, "name": t.meta.name if t.meta else t.label, "role": t.role,
                 "version": t.meta.version if t.meta else "?",
                 "pieces": t.meta.num_pieces if t.meta else 0, "have": sum(t.have),
+                # of the pieces we still need from it, how many connected peers hold
+                "needed": t.swarm[0] if t.swarm else 0,
+                "swarm": t.swarm[1] if t.swarm else None,
                 "peers": st.get("peers", 0), "seeds": st.get("seeds", 0),
                 "down": st.get("download_rate", 0), "up": st.get("upload_rate", 0),
                 "downloaded": st.get("downloaded", 0), "uploaded": st.get("uploaded", 0),
+                "uploaded_ever": st.get("uploaded_ever", 0),
                 "failed": st.get("failed_bytes", 0), "redundant": st.get("redundant_bytes", 0),
                 "stalled": time.monotonic() < t.stalled_until,
                 "asking": sum(1 for p in t.priorities or () if p),
