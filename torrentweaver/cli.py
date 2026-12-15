@@ -253,6 +253,7 @@ class Screen:
     def __init__(self, live):
         self.live = live
         self.block = []
+        self.footer = 0     # last lines of the block, kept when it doesn't fit
         self.drawn = 0      # lines on the screen, above the cursor
         self.last = (None, 0)
 
@@ -270,20 +271,22 @@ class Screen:
         lines = self.block
         if len(lines) >= rows:
             # what scrolls off the top could not be redrawn
-            keep = max(rows - 2, 1)
-            lines = lines[:keep] + [f"  ... and {len(lines) - keep} more"]
+            footer = lines[len(lines) - self.footer:] if self.footer else []
+            keep = max(rows - 2 - len(footer), 1)
+            lines = lines[:keep] + [f"  ... and {len(lines) - keep - len(footer)} more"] + footer
         sys.stdout.write("".join(fit(x, columns - 1) + "\n" for x in lines))
         sys.stdout.flush()
         self.drawn = len(lines)
 
-    def replace(self, lines):
+    def replace(self, lines, footer=0):
         self.clear()
         self.block = lines
+        self.footer = footer
         self.draw()
 
     def show(self, snap):
         if self.live:
-            self.replace(list(render(snap)))
+            self.replace(list(render(snap)), footer=1 if outlook(snap) else 0)
             return
         now = time.monotonic()
         if snap["verified"] != self.last[0] and now - self.last[1] > 30:
@@ -330,23 +333,45 @@ def fit(text, width):
     return out + "…"
 
 
-def summary(snap, live=True):
-    """One line about the whole download. Live, with the speed and the time left."""
+def ratio(snap):
+    """Sent per received, in all runs together; none before anything arrived."""
+    received = sum(t.get("downloaded_ever", 0) for t in snap["torrents"])
+    if received:
+        return f"ratio {sum(t.get('uploaded_ever', 0) for t in snap['torrents']) / received:.3f}"
+
+
+def progress(snap, live=True):
+    """The first line of the status: how far, the ratio, and live, how fast."""
     if not snap["files"]:
         return "no file list yet"
-    left = snap["wanted"] - snap["verified"]
     text = (f"{percent(snap['verified'], snap['wanted'])} of {size(snap['wanted'])}, "
             f"{snap['files_done']}/{snap['files']} files")
-    rate = sum(t["down"] for t in snap["torrents"]) if live else 0
-    if live and left:
-        text += f", {size(rate)}/s"
-    reachable = left - snap["unsourced"] if left else 0
-    if left and snap["unsourced"]:
-        text += f", {size(snap['unsourced'])} not held by any connected peer"
-    if reachable > 0 and rate >= 1024:
-        eta = duration(reachable / rate)
-        text += f", the rest in {eta}" if snap["unsourced"] else f", {eta} left"
+    if share := ratio(snap):
+        text += f", {share}"
+    if live:
+        text += (f", down {size(sum(t['down'] for t in snap['torrents']))}/s"
+                 f", up {size(sum(t['up'] for t in snap['torrents']))}/s")
     return text
+
+
+def outlook(snap, live=True):
+    """The last line of the status: what no swarm has, and live, the time left."""
+    left = snap["wanted"] - snap["verified"] if snap["files"] else 0
+    if not left:
+        return None
+    parts = []
+    if snap["unsourced"]:
+        parts.append(f"{size(snap['unsourced'])} not available in any swarm")
+    rate = sum(t["down"] for t in snap["torrents"]) if live else 0
+    if left > snap["unsourced"] and rate >= 1024:
+        eta = duration((left - snap["unsourced"]) / rate)
+        parts.append(f"{eta} left for the available pieces" if snap["unsourced"] else f"{eta} left")
+    return ", ".join(parts) or None
+
+
+def summary(snap, live=True):
+    """All of it in one line, for logs."""
+    return ", ".join(x for x in (progress(snap, live), outlook(snap, live)) if x)
 
 
 def row(t, *columns):
@@ -369,18 +394,16 @@ def in_swarm(t):
 
 
 def render(snap, live=True):
-    yield summary(snap, live)
-    yield (f"{'pieces':>6}  {'swarm':>6}  {'download':>12}  {'upload':>12}  {'total sent':>10}"
-           "  peers  seeds  role    torrent")
+    """The status: progress and speeds, a line per torrent, what no swarm has and the time left."""
+    yield progress(snap, live)
+    yield (f"{'pieces':>6}  {'swarm':>6}  {'download':>12}  {'upload':>12}  {'total rcvd':>10}  {'total sent':>10}"
+           "  seeds  peers  role    torrent")
     for t in snap["torrents"]:
         yield row(t, in_swarm(t), f"{size(t['down']) + '/s':>12}", f"{size(t['up']) + '/s':>12}",
-                  f"{size(t.get('uploaded_ever', 0)):>10}", f"{t['peers']:>5}", f"{t['seeds']:>5}")
-
-
-def total_sent(snap):
-    """For tw status, below the table."""
-    if len(snap["torrents"]) > 1:
-        return f"total sent in all runs: {size(sum(t.get('uploaded_ever', 0) for t in snap['torrents']))}"
+                  f"{size(t.get('downloaded_ever', 0)):>10}", f"{size(t.get('uploaded_ever', 0)):>10}",
+                  f"{t['seeds']:>5}", f"{t['peers']:>5}")
+    if line := outlook(snap, live):
+        yield line
 
 
 def duration(seconds):
@@ -423,7 +446,7 @@ def cmd_status(args):
     if snap:
         running = is_running(snap)
         age = "" if running else f" (not running; last seen {time.ctime(snap['time'])})"
-        lines = list(render(snap, live=running)) + [x for x in [total_sent(snap)] if x]
+        lines = list(render(snap, live=running))
         for i, line in enumerate(lines):
             line += age if i == 0 else ""
             print(fit(line, shutil.get_terminal_size().columns) if sys.stdout.isatty() else printable(line))

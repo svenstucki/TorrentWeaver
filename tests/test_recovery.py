@@ -361,7 +361,7 @@ class CommandLine(SwarmCase):
         while time.monotonic() < deadline:
             if (self.tmp / "dl" / STATE_DIR / "state.db").exists():
                 out = self.tw("status", "dl")
-                if "not held by any connected peer" in out and "0.0%" not in out.splitlines()[0]:
+                if "not available in any swarm" in out and "0.0%" not in out.splitlines()[0]:
                     break
             time.sleep(0.5)
         else:
@@ -377,7 +377,7 @@ class CommandLine(SwarmCase):
 
         out = self.tw("status", "dl", "--files")
         self.assertIn("100%", out)
-        self.assertIn("total sent in all runs: ", out)      # two torrents
+        self.assertIn(", ratio ", out.splitlines()[0])
         self.assertIn("Film/film.mkv", out)
         self.assertEqual(len(json.loads(self.tw("status", "dl", "--json"))["files"]), 2)
         self.assertIn("same", self.tw("matches", "dl"))

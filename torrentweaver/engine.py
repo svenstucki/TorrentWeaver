@@ -1275,7 +1275,7 @@ class Engine:
                 "peers": st.get("peers", 0), "seeds": st.get("seeds", 0),
                 "down": st.get("download_rate", 0), "up": st.get("upload_rate", 0),
                 "downloaded": st.get("downloaded", 0), "uploaded": st.get("uploaded", 0),
-                "uploaded_ever": st.get("uploaded_ever", 0),
+                "downloaded_ever": st.get("downloaded_ever", 0), "uploaded_ever": st.get("uploaded_ever", 0),
                 "failed": st.get("failed_bytes", 0), "redundant": st.get("redundant_bytes", 0),
                 "stalled": time.monotonic() < t.stalled_until,
                 "asking": sum(1 for p in t.priorities or () if p),

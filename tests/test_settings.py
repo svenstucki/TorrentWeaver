@@ -97,21 +97,22 @@ class Limits(SwarmCase):
         self.assertGreaterEqual(leech.status(1)["downloaded"], self.SIZE)
         return self.SIZE / (time.monotonic() - began)
 
-    def test_total_sent_survives_restarts(self):
+    def test_totals_survive_restarts(self):
         self.download()
         self.upload(0)
         e = self.engine
-        # (libtorrent adds to the total once a second)
-        self.assertTrue(self.run_until(lambda: e.snapshot()["torrents"][0]["uploaded_ever"] >= self.SIZE, 5))
+
+        def totals():
+            t = e.snapshot()["torrents"][0]
+            return t["downloaded_ever"], t["uploaded_ever"]
+        # (libtorrent adds to the totals once a second)
+        self.assertTrue(self.run_until(lambda: min(totals()) >= self.SIZE, 5), totals())
         root = e.root
-        for _ in range(2):      # the second time from what a run without uploads saved
+        for _ in range(2):      # the second time from what a run without transfers saved
             self.stop()
             e = self.start(root)
-
-            def sent():
-                return e.snapshot()["torrents"][0]["uploaded_ever"]
-            self.assertTrue(self.run_until(lambda: sent() >= self.SIZE, 5), sent())
-            self.assertLess(sent(), 2 * self.SIZE)
+            self.assertTrue(self.run_until(lambda: min(totals()) >= self.SIZE, 5), totals())
+            self.assertLess(max(totals()), 2 * self.SIZE)
 
     def test_this_computer_is_exempt(self):
         with mock.patch.object(self, "limit_loopback", False):

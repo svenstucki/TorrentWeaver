@@ -2,13 +2,13 @@
 
 Completes poorly seeded downloads by combining several torrents.
 
-Popular files often exist in many torrents: other releases, other folder names,
-other piece sizes. When each swarm is missing something, an ordinary client gets
-stuck in all of them. TorrentWeaver treats the torrents as sources for one
-download. A byte verified through any of them counts for all of them.
+Popular files often exist in several torrents: under other names, in other folders,
+or with other piece sizes. When each swarm is missing something, an ordinary client
+gets stuck in all of them. TorrentWeaver treats the torrents as sources for one
+download. Data verified in one torrent is used by all of them.
 
-It handles v1, v2 and hybrid torrents, and magnet links. Completion comes first;
-speed is secondary.
+It handles v1, v2 and hybrid torrents, and magnet links. It aims to finish a
+download, not to be fast.
 
 ## Build
 
@@ -26,7 +26,6 @@ folder and installs nothing elsewhere. The first build takes one to two minutes.
 ## Use
 
 ```bash
-./tw compare one.torrent two.torrent            # what do they have in common?
 ./tw add ~/dl/film one.torrent                  # a target: you want its files
 ./tw add -c ~/dl/film two.torrent 'magnet:?…'   # contributors: they only help
 ./tw run ~/dl/film                              # until complete; Ctrl-C any time
@@ -43,23 +42,44 @@ folder and installs nothing elsewhere. The first build takes one to two minutes.
 | `tw verify DIR` | Hash the files on disk against every torrent again. |
 | `tw clean DIR` | Delete the working data when you are done. |
 
-`tw run` can stay up for weeks. "Not held by any connected peer" in its status is
-the amount that no swarm can supply right now; it keeps looking. The time left is
-for the rest, at the current speed. Per torrent, `pieces` is how much of it we have, and
-`swarm` how much of what we still need from it the connected peers hold: pieces
-with bytes of wanted files that we still lack. A file that is only a weak candidate,
-or similar, counts for the bytes that no better source holds. `-` means we need
-nothing from it. `total sent` is what we uploaded of it, in all runs together,
-without protocol overhead. If you find
-another torrent with the file, `tw add -c` it to the running download. To add several
-over time, keep `tw add -i` open in a second window and paste paths or magnet links.
-
-You can add targets at any time too, even to a finished download: add the torrent
-without `-c`, then `tw run` again. A target means all of its files; single files can't
-be picked, and a contributor can't be turned into a target later.
-
 Finished files appear under the target torrent's own names. Everything else is in
 `DIR/.torrentweaver`. Existing files are never overwritten.
+
+### Status
+
+`tw status DIR` shows the progress, and so does `tw run` while it is running:
+
+```
+70.7% of 4.0 GiB, 5/78 files, ratio 0.005, down 1.2 MiB/s, up 4.5 KiB/s
+pieces   swarm      download        upload  total rcvd  total sent  seeds  peers  role    torrent
+ 70.7%   12.0%     1.2 MiB/s     4.0 KiB/s     2.8 GiB    12.3 MiB      0      5  target  Film
+ 27.2%    0.0%         0 B/s       512 B/s    40.1 MiB     1.1 MiB      0      2  helper  Film.Remux
+940.0 MiB not available in any swarm, 3 min left for the available pieces
+```
+
+The ratio is what all torrents sent, divided by what they received, over all runs.
+The last line says how much of your files no connected peer has right now. `tw run`
+keeps looking for it. The time left covers the rest, at the current speed.
+
+| Column | Meaning |
+|---|---|
+| `pieces` | Share of this torrent's pieces that are verified |
+| `swarm` | Share of the pieces still needed from this torrent that its connected peers have; `-` if nothing more is needed from it |
+| `total rcvd` | Downloaded for this torrent over all runs, without protocol overhead |
+| `total sent` | Uploaded from this torrent over all runs, without protocol overhead |
+
+With `-f`, `tw status` also lists every wanted file, finished ones first, then the most
+complete.
+
+### Adding torrents
+
+`tw run` can stay up for weeks. If you find another torrent with a file you are
+missing, `tw add -c` it to the running download. To add several over time, keep
+`tw add -i DIR` open in a second window and paste paths or magnet links.
+
+You can add targets at any time too, even to a finished download: add the torrent
+without `-c`, then `tw run` again. A target means all of its files. Single files
+can't be picked, and a contributor can't be turned into a target later.
 
 ### Settings
 
@@ -74,7 +94,7 @@ max_download_speed = 5000
 # false: protocol overhead doesn't count towards the limits.
 rate_limit_ip_overhead = false
 
-# Upload for all torrents together whose connected peers have nothing we need.
+# Upload for all torrents together whose connected peers have nothing you need.
 unhelpful_upload_speed = 1
 ```
 
@@ -87,34 +107,37 @@ too, because acknowledging received data counts as upload: in tests, downloads r
 15 to 30 times the upload limit. With `rate_limit_ip_overhead = false` they are not
 held back, and the real upload is somewhat above the limit while downloading fast.
 
-Peers mostly give to those who give to them. With `unhelpful_upload_speed`, torrents
-whose connected peers hold nothing we still need (`swarm` is 0% or `-` in the status)
-share that upload limit, and the rest of `max_upload_speed` goes to the swarms that
-give. A torrent leaves the group as soon as a peer has something for us. Other
-programs on the same computer are exempt here too.
+Peers mainly upload to peers that upload to them. With `unhelpful_upload_speed`,
+torrents whose connected peers have nothing you still need (`swarm` is 0% or `-` in
+the status) share that upload limit, and the swarms that give get the rest. A torrent
+leaves the group as soon as one of its peers has something you need. Other programs
+on the same computer are exempt here too.
 
 `--max-up` and `--max-down` override the file for one run, and `--settings FILE` reads
 another file. A misspelt or invalid setting is an error. Changes take effect at the next
 `tw run`.
 
-### Other options
+### Other options for `tw run`
 
-`--peer IP:PORT` always tries this peer, for every torrent. Use it for another client on
-the same computer, which is often not found otherwise: `--peer 127.0.0.1:43231`, with
-the port that client accepts incoming connections on.
-
-`--seed` keeps uploading afterwards, `--recheck` hashes
-everything on disk first, `--stall-after` sets how long a silent swarm gets before
-another is tried, and `--set NAME=VALUE` passes any libtorrent setting (for example
-`--set outgoing_interfaces=tun0`).
+| Option | Effect |
+|---|---|
+| `--peer IP:PORT` | Always try this peer, for every torrent. Use it for another client on the same computer, which is often not found otherwise: `--peer 127.0.0.1:43231`, with the port that client accepts incoming connections on. |
+| `--seed` | Keep running and uploading when the download is complete. |
+| `--recheck` | Hash everything on disk before starting. |
+| `--stall-after SECONDS` | Try another swarm when one delivers nothing for this long (default 120). |
+| `--port PORT` | Listening port (default 6881). |
+| `--no-dht` | Don't use the DHT. |
+| `--limit-loopback` | Apply the speed limits to other programs on the same computer as well. |
+| `--set NAME=VALUE` | Any libtorrent setting, for example `--set outgoing_interfaces=tun0`. |
+| `-v` | Log lines instead of a live display. |
 
 ### Privacy
 
 As with any BitTorrent client, your IP address is visible to every swarm you join, and
 verified data is uploaded to its peers. Only add torrents you may share.
 
-The program does not say what it is. No name or version, neither its own nor
-libtorrent's, is sent to trackers, peers, web seeds, the DHT or your router:
+TorrentWeaver doesn't identify itself: no name or version, neither its own nor
+libtorrent's, is sent to trackers, peers, web seeds, the DHT or your router.
 
 - Peer IDs are entirely random, and differ per torrent and per connection.
 - Trackers see the user agent `curl/7.81.0`, libtorrent's choice for anonymous use. Web
@@ -133,33 +156,46 @@ Private trackers that only admit known clients will refuse an unknown one. For t
 
 ## How it works
 
-**Matching.** Equal v2 Merkle roots settle it. So do equal v1 piece hashes where
-piece size and alignment agree. Otherwise files of equal size are *candidates*:
-once one torrent has verified some bytes, they are hashed against the other
-torrent's pieces. That needs no peers in the other swarm. Short pieces and runs of
-zeros are not accepted as proof.
+### Matching
 
-**Shared storage.** Files proven identical share one file on disk. libtorrent's disk
-layer is replaced (`native/`), so every torrent reads and writes the same bytes.
-Incoming blocks wait in a staging area and reach the shared file only after
-their piece passes the hash of the torrent they came from.
+Files with the same v2 Merkle root are the same. So are files whose v1 piece hashes
+match, where piece size and alignment agree. Otherwise files of equal size are
+*candidates*: once one torrent has verified some bytes, they are hashed against the
+other torrent's pieces. That needs no peers in the other swarm. Short pieces and runs
+of zeros are not accepted as proof.
 
-**Verification.** Each torrent keeps its own record of passed pieces, and verified
-byte ranges are derived from those records alone. A piece assembled from other
-torrents' data must still pass this torrent's hash. If shared data ever fails one,
-the files are separated again and each torrent keeps what it verified.
+Candidates that look alike, by name, extension or a size that no other file in
+either torrent has, are planned as one file until a hash shows otherwise. The
+others, and nearly identical files (see below), are only asked for bytes that no
+better source can supply.
 
-**Scheduling.** Torrents cut a file at different places, so missing bytes are split
-at every piece boundary of every torrent. Each stretch has a rarity: the number of
-peers holding it across all swarms. The rarest go first, each to the piece that
-wastes the least. Inside a piece, only blocks missing from shared storage are requested.
+### Shared storage
 
-**Nearly identical files**, such as the same recording with different tags, are kept
+Files proven identical share one file on disk. libtorrent's disk layer is replaced
+(`native/`), so every torrent reads and writes the same bytes. Incoming blocks wait
+in a staging area and reach the shared file only after their piece passes the hash
+of the torrent they came from.
+
+Data is synced to disk before it is recorded as verified, so a crash costs about a
+minute of progress at most. Finished files that changed on disk are checked at the
+next start.
+
+### Verification
+
+Each torrent keeps its own record of passed pieces, and verified byte ranges are
+derived from those records alone. A piece assembled from other torrents' data must
+still pass this torrent's hash. If shared data ever fails one, the files are
+separated again and each torrent keeps what it verified.
+
+Nearly identical files, such as the same recording with different tags, are kept
 apart but still exchange the pieces that match.
 
-**Interruptions.** Data is synced to disk before it is recorded as verified, so a
-crash costs about a minute of progress at most. Finished files that changed on disk
-are checked at the next start.
+### Scheduling
+
+Torrents cut a file at different places, so missing bytes are split at every piece
+boundary of every torrent. Each stretch has a rarity: the number of peers holding it
+across all swarms. The rarest go first, each to the piece that wastes the least.
+Inside a piece, only blocks missing from shared storage are requested.
 
 ### What "complete" means
 
@@ -193,13 +229,38 @@ They run real swarms on localhost, with seeds that use libtorrent's own storage 
 are missing chosen parts. `tests/test_random.py` compares random scenarios with what
 the swarms could supply in theory; `TW_ROUNDS=100 TW_SEED=1` runs more of them.
 
+One after the other they take about three and a half minutes. Most of that is
+waiting, so running the test files in parallel takes about a minute and a half:
+
+```bash
+ls tests/test_*.py | sed 's|/|.|; s|\.py$||' | xargs -P 4 -n 1 .venv/bin/python -m unittest
+```
+
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `native/` | C++: shared storage, libtorrent disk backend, Python bindings |
 | `patches/` | Changes to libtorrent, applied by the build script |
-| `torrentweaver/engine.py` | Ties it together: sharing, merging, splitting, saving |
+| `scripts/build.sh` | Fetches the dependencies and builds |
+| `tw` | Runs the program with the project's own Python |
+| `torrentweaver/cli.py` | The `tw` commands and the status display |
+| `torrentweaver/engine.py` | Main loop: shared files, merging and splitting, saving the state |
 | `torrentweaver/planner.py` | Which piece from which swarm |
 | `torrentweaver/matching.py` | Which files are the same |
+| `torrentweaver/metainfo.py` | Reading torrent metadata |
+| `torrentweaver/ranges.py` | Sets of byte ranges |
+| `torrentweaver/db.py` | The saved state, in SQLite |
+| `torrentweaver/settings.py` | The settings file |
 | `torrentweaver/verify.py` | Independent check of the result |
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE). The files in `patches/` change libtorrent and
+are under libtorrent's own license, also BSD 3-Clause.
+
+A built `torrentweaver/_native*.so` contains libtorrent (BSD 3-Clause), Boost
+(Boost Software License 1.0) and pybind11 (BSD 3-Clause), and uses OpenSSL 3
+(Apache 2.0). If you pass it on, include their license notices. Apart from the
+excerpts in the patches, this repository contains none of their code: the build
+script downloads it.

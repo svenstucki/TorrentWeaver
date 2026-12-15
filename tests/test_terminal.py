@@ -1,6 +1,7 @@
 """What people see: `tw run` and `tw add -i` in a pseudo terminal."""
 
 import fcntl
+import io
 import os
 import pty
 import re
@@ -11,8 +12,9 @@ import subprocess
 import termios
 import time
 import unittest
+from unittest import mock
 
-from torrentweaver.cli import cells, fit, render, report, sources_in, summary, total_sent
+from torrentweaver.cli import Screen, cells, fit, outlook, progress, render, report, sources_in, summary
 from torrentweaver.db import Database
 from torrentweaver.engine import STATE_DIR
 from torrentweaver.metainfo import Metainfo
@@ -255,32 +257,54 @@ class Pieces(unittest.TestCase):
 
     def test_time_left(self):
         mib = 1024 * 1024
-        self.assertEqual(summary(self.snap(torrents=[])), "40.0% of 1000.0 MiB, 1/4 files, 0 B/s")
-        fast = self.snap(torrent={"down": 2 * mib})
-        self.assertEqual(summary(fast), "40.0% of 1000.0 MiB, 1/4 files, 2.0 MiB/s, 5 min left")
+        self.assertEqual(progress(self.snap(torrents=[])), "40.0% of 1000.0 MiB, 1/4 files, down 0 B/s, up 0 B/s")
+        self.assertIsNone(outlook(self.snap(torrents=[])))
+        fast = self.snap(torrent={"down": 2 * mib, "up": 3 * 1024})
+        self.assertEqual(progress(fast), "40.0% of 1000.0 MiB, 1/4 files, down 2.0 MiB/s, up 3.0 KiB/s")
+        self.assertEqual(outlook(fast), "5 min left")
         part = self.snap(torrent={"down": 2 * mib}, unsourced=480 * mib)
-        self.assertEqual(summary(part), "40.0% of 1000.0 MiB, 1/4 files, 2.0 MiB/s, "
-                                        "480.0 MiB not held by any connected peer, the rest in 1 min")
+        self.assertEqual(outlook(part), "480.0 MiB not available in any swarm, 1 min left for the available pieces")
+        # first and last line of the display, in one line for logs
+        self.assertEqual(summary(part), "40.0% of 1000.0 MiB, 1/4 files, down 2.0 MiB/s, up 0 B/s, "
+                                        "480.0 MiB not available in any swarm, 1 min left for the available pieces")
+        lines = list(render(part))
+        self.assertEqual((lines[0], lines[-1]), (progress(part), outlook(part)))
         # a run that ended has no speed
         self.assertEqual(summary(fast, live=False), "40.0% of 1000.0 MiB, 1/4 files")
+        self.assertEqual(summary(part, live=False), "40.0% of 1000.0 MiB, 1/4 files, "
+                                                    "480.0 MiB not available in any swarm")
         done = self.snap(torrent={"down": 2 * mib}, verified=1000 * mib, files_done=4)
-        self.assertEqual(summary(done), "100% of 1000.0 MiB, 4/4 files")
+        self.assertEqual(summary(done), "100% of 1000.0 MiB, 4/4 files, down 2.0 MiB/s, up 0 B/s")
+        self.assertEqual(len(list(render(done))), 3)
 
     def test_swarm_column(self):
         header, line = list(render(self.snap()))[1:]
-        self.assertEqual(header.split()[:7], ["pieces", "swarm", "download", "upload", "total", "sent", "peers"])
+        self.assertEqual(header.split(), ["pieces", "swarm", "download", "upload", "total", "rcvd",
+                                          "total", "sent", "seeds", "peers", "role", "torrent"])
         self.assertEqual(line.split()[:3], ["40.0%", "75.0%", "0"])
         nothing = list(render(self.snap(torrent={"needed": 0, "swarm": None})))[2]
         self.assertEqual(nothing.split()[:3], ["40.0%", "-", "0"])
 
-    def test_total_sent(self):
-        snap = self.snap(torrent={"uploaded_ever": 3 * 1024 * 1024})
-        self.assertEqual(list(render(snap))[2].split()[6:8], ["3.0", "MiB"])
-        self.assertIsNone(total_sent(snap))     # the column says it all
-        snap["torrents"].append({**snap["torrents"][0], "uploaded_ever": 1024 * 1024})
-        self.assertEqual(total_sent(snap), "total sent in all runs: 4.0 MiB")
-        # only tw status has it: it would be one more line in the live display
-        self.assertNotIn("total sent in all runs", "\n".join(render(snap)))
+    def test_totals(self):
+        snap = self.snap(torrent={"downloaded_ever": 5 * 1024 * 1024, "uploaded_ever": 3 * 1024 * 1024,
+                                  "seeds": 2, "peers": 7})
+        self.assertEqual(list(render(snap))[2].split()[6:12], ["5.0", "MiB", "3.0", "MiB", "2", "7"])
+        snap["torrents"].append({**snap["torrents"][0], "downloaded_ever": 0, "uploaded_ever": 1024 * 1024})
+        self.assertEqual(progress(snap, live=False), "40.0% of 1000.0 MiB, 1/4 files, ratio 0.800")
+        # nothing received yet: no ratio
+        self.assertNotIn("ratio", progress(self.snap(torrent={"uploaded_ever": 1024})))
+
+    def test_cut_to_the_terminal(self):
+        """The line under the table stays when the rows don't fit."""
+        snap = self.snap(torrent={"down": 2 * 1024 * 1024})
+        snap["torrents"] *= 10
+        screen = Screen(True)
+        out = io.StringIO()
+        with mock.patch("shutil.get_terminal_size", return_value=(200, 8)), mock.patch("sys.stdout", out):
+            screen.replace(list(render(snap)), footer=1)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 7)     # the cursor is on the last line
+        self.assertEqual(lines[-2:], ["  ... and 7 more", outlook(snap)])
 
     def test_report_without_a_file_list(self):
         t = {"name": "m", "role": "target", "pieces": 0, "have": 0, "stalled": False, "error": "",
