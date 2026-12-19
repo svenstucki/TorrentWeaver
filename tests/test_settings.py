@@ -119,12 +119,43 @@ class Limits(SwarmCase):
             self.assertGreater(self.download(download_rate_limit=500_000), 2_000_000)
             self.assertGreater(self.upload(500_000), 2_000_000)
 
-    def serve(self, **kw):
-        """Bytes sent in 3 seconds to a peer that has nothing for us, while
-        another peer gives, and to a new one after the giving peer left."""
+    def test_limited_downloads_do_not_pause(self):
+        limit = 100_000
         s, _ = self.seed(self.data, self.content)
         root = self.job()
         key = self.add(root, self.data)
+        e = self.start(root)
+        e.session.apply_settings({"download_rate_limit": limit})
+        self.connect(key, s)
+
+        def received():
+            return e.session.status(key)["downloaded"]
+        self.assertTrue(self.run_until(received, 10))
+        began = last = time.monotonic()
+        first = have = received()
+        longest = 0
+        while time.monotonic() - began < 12:
+            e.tick(20)
+            if received() != have:
+                have, last = received(), time.monotonic()
+            longest = max(longest, time.monotonic() - last)
+        self.assertLess(longest, 2.5)
+        self.assertGreater(have - first, 0.8 * 12 * limit)
+        self.assertLess(have - first, 1.3 * 12 * limit)
+
+    def serve(self, **kw):
+        """Bytes sent in 3 seconds to a peer that has nothing for us, while
+        another peer gives, and to a new one after the giving peer left."""
+        # As a private torrent: otherwise the peers hear of each other from us,
+        # and the first one gets everything from the giving one.
+        assert self.data.count(b"12:piece lengthi") == self.data.count(b"6:pieces") == 1
+        at = self.data.index(b"6:pieces")
+        end = at + 8 + self.data[at + 8:].index(b":") + 1
+        end += int(self.data[at + 8:end - 1])
+        data = self.data[:end] + b"7:privatei1e" + self.data[end:]
+        s, _ = self.seed(data, self.content)
+        root = self.job()
+        key = self.add(root, data)
         e = self.start(root, **kw)
         e.session.apply_settings({"download_rate_limit": 300_000})
         self.connect(key, s)
@@ -135,7 +166,7 @@ class Limits(SwarmCase):
             place.mkdir()
             session = _native.Session(LOCAL)
             self.seeds.append(session)
-            session.add(1, data=self.data, save_path=str(place))
+            session.add(1, data=data, save_path=str(place))
             session.connect_peer(1, "127.0.0.1", e.session.listen_port())
             return session
 
@@ -149,6 +180,10 @@ class Limits(SwarmCase):
         while_giving = sent(3)
         first.close()
         s.close()
+        # With a download limit, what the giving peer had already sent is read
+        # first. Until then it counts as connected.
+        t = e.torrents[key]
+        self.assertTrue(self.run_until(lambda: not (t.swarm and t.swarm[1]), 15), t.swarm)
         sent(1)
         leech()
         return while_giving, sent(3)

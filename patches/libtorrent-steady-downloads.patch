@@ -1,0 +1,24 @@
+Read steadily from a peer when downloads are limited, instead of nothing for up
+to ten seconds and then a lot at once.
+
+--- a/src/bandwidth_manager.cpp
++++ b/src/bandwidth_manager.cpp
+@@ -10,6 +10,7 @@
+ */
+ 
+ #include "libtorrent/aux_/bandwidth_manager.hpp"
++#include "libtorrent/aux_/peer_connection.hpp"
+ 
+ #if TORRENT_USE_ASSERTS
+ #include <climits>
+@@ -176,7 +177,10 @@
+ 		for (auto i = m_queue.begin(); i != m_queue.end();)
+ 		{
+ 			int a = i->assign_bandwidth();
++			// A download request covers all the data the peer was asked for.
++			// Don't make it wait for all of that, but for a few packets' worth.
+ 			if (i->assigned == i->request_size
++				|| (m_channel == peer_connection::download_channel && i->assigned >= 4096)
+ 				|| (i->ttl <= 0 && i->assigned > 0))
+ 			{
+ 				a += i->request_size - i->assigned;
