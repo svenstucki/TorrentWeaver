@@ -537,6 +537,11 @@ PYBIND11_MODULE(_native, m)
 
 	m.def("informative", [](std::string_view const b) { return tw::looks_informative(b.data(), b.size()); }
 		, "data"_a);
+	m.def("compare", [](std::string_view const a, std::string_view const b) {
+			if (a.size() != b.size()) throw std::invalid_argument("lengths differ");
+			auto const d = tw::compare(a.data(), b.data(), a.size());
+			return py::make_tuple(d.first, d.last, d.count, d.zeros_a, d.zeros_b);
+		}, "a"_a, "b"_a);
 	m.def("parse_torrent", &parse_torrent, "data"_a);
 	m.def("parse_info", &parse_info, "info"_a);
 	m.def("parse_magnet", &parse_magnet, "uri"_a);
@@ -557,6 +562,11 @@ PYBIND11_MODULE(_native, m)
 				{ py::gil_scoped_release rel; r = s.read_slot(slot, off, len); }
 				return py::bytes(r);
 			}, "slot"_a, "offset"_a, "length"_a)
+		.def("read_piece", [](store& s, int key, int piece) {
+				std::string r;
+				{ py::gil_scoped_release rel; r = s.read_piece(key, piece); }
+				return py::bytes(r);
+			}, "torrent"_a, "piece"_a)
 		.def("copy_ranges", &store::copy_ranges, release_gil(), "src"_a, "dst"_a, "ranges"_a)
 		.def("merge_slots", &store::merge_slots, release_gil(), "src"_a, "dst"_a)
 		.def("slot_block_hashes", [](store& s, int slot) {

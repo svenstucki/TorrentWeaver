@@ -1,10 +1,12 @@
 """What we need to know about a torrent: its layout and its hashes."""
 
 from bisect import bisect_right
-from hashlib import sha256
+from functools import cached_property
+from hashlib import sha1, sha256
 from typing import NamedTuple
 
 from . import _native
+from .ranges import RangeSet
 
 BLOCK = _native.BLOCK
 ZERO_HASH = bytes(32)
@@ -138,6 +140,25 @@ class Metainfo:
 
     def v1_piece_hash(self, piece):
         return self.piece_hashes[piece * 20:piece * 20 + 20]
+
+    @cached_property
+    def zero_pieces(self):
+        """Pieces that are nothing but zeros, going by their v1 hash."""
+        if not self.has_v1:
+            return frozenset()
+        hashes = {}
+        out = []
+        for p in range(self.num_pieces):
+            n = min(self.piece_length, self.total_size - p * self.piece_length)
+            if n not in hashes:
+                hashes[n] = sha1(bytes(n)).digest()
+            if self.v1_piece_hash(p) == hashes[n]:
+                out.append(p)
+        return frozenset(out)
+
+    def zeros(self, f):
+        """The bytes of a file that its hashes show to be zeros."""
+        return RangeSet(self.piece_range(f, p) for p in self.pieces(f) if p in self.zero_pieces)
 
     def v2_piece_hash(self, piece):
         """(expected hash, leaves in its tree), or None while it is unknown."""

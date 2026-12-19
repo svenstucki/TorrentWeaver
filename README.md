@@ -190,6 +190,10 @@ separated again and each torrent keeps what it verified.
 Nearly identical files, such as the same recording with different tags, are kept
 apart but still exchange the pieces that match.
 
+A torrent can contain zeros in place of real data if the person who created it only had
+an incomplete copy. `tw matches` lists such files as `similar`. Their intact pieces are
+used, but pieces known to be all zeros are not requested.
+
 ### Scheduling
 
 Torrents cut a file at different places, so missing bytes are split at every piece

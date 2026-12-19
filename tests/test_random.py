@@ -40,6 +40,83 @@ class RandomSwarms(Complementary):
                 self.setUp()
                 self.one_round(n)
 
+    def test_holes(self):
+        """Helpers made from incomplete downloads must not spoil the good ones."""
+        first = int(os.environ.get("TW_SEED", 1))
+        for n in range(first, first + int(os.environ.get("TW_ROUNDS", 6))):
+            with self.subTest(seed=n):
+                self.tearDown()
+                self.setUp()
+                self.holes_round(n)
+
+    def holes_round(self, n):
+        rnd = random.Random(n)
+        files = {x: rnd.randbytes(rnd.randint(1_000_000, 3_000_000)) for x in ("one.mkv", "two.mkv")}
+        good, bad = rnd.randint(2, 3), rnd.randint(1, 2)
+        unit = rnd.choice([16, 64, 256]) * KiB      # pieces of the torrent the holes come from
+        torrents, held_by_good = [], {x: RangeSet() for x in files}
+        for t in range(good + bad):
+            mine = dict(files)
+            if t >= good:
+                for file, data in files.items():
+                    data = bytearray(data)
+                    for at in range(-rnd.randrange(unit), len(data), unit):
+                        if rnd.random() < 0.3:
+                            x, y = max(at, 0), min(at + unit, len(data))
+                            data[x:y] = bytes(y - x)
+                    mine[file] = bytes(data)
+            mine = {f"T{t}/{x}": data for x, data in mine.items()}
+            if rnd.random() < 0.5:
+                mine = {f"T{t}/info.txt": rnd.randbytes(rnd.randint(1, 50_000)), **mine}
+            data, base = self.torrent(mine, rnd.choice([32, 64, 256, 512]) * KiB)
+            meta = Metainfo.from_torrent(data)
+            lacking = {}
+            for path, body in mine.items():
+                if rnd.random() < 0.8:
+                    a = rnd.randrange(len(body))
+                    lacking[path] = [(a, min(len(body), a + rnd.randrange(len(body)) // 2 + 1))]
+            if t < good:
+                for f in meta.payload_files:
+                    if name(f.path) in files:
+                        have = [not any(RangeSet(lacking.get(g.path, [])).inside(a, a + size)
+                                        for g, a, size in meta.segments(p)) for p in range(meta.num_pieces)]
+                        held_by_good[name(f.path)].update(held(meta, f.index, have))
+            torrents.append((data, base, lacking))
+        order = list(range(len(torrents)))
+        rnd.shuffle(order)
+        root = self.job()
+        keys = {}
+        for t in order:
+            keys[t] = self.add(root, torrents[t][0], role="target" if t == 0 else "contributor")
+        sessions = {}
+        for t in order:
+            try:
+                sessions[t], _ = self.seed(*torrents[t])
+            except AssertionError:
+                sessions[t] = self.seeds[-1]
+        e = self.start(root, stall_after=3)
+        for t in order:     # not all at once, so that any of them can come first
+            self.connect(keys[t], sessions[t])
+            self.run_until(lambda: False, rnd.choice([0, 0.5, 1.5]))
+
+        wanted = {name(f.path): f for f in e.torrents[keys[0]].meta.payload_files if name(f.path) in files}
+
+        def missing():
+            return {x: [r for a, b in held_by_good[x] for r in
+                        e.slots[e.torrents[keys[0]].slots[f.index]].ranges.outside(a, b)] for x, f in wanted.items()}
+        self.run_until(lambda: not any(missing().values()), 40)
+        self.assertFalse(any(missing().values()), (n, missing(), e.pairs))
+        for x, f in wanted.items():
+            slot = e.slots[e.torrents[keys[0]].slots[f.index]]
+            for a, b in slot.ranges:
+                self.assertTrue(e.store.read_slot(slot.id, a, b - a) == files[x][a:b], (n, x))
+        fine = {keys[t] for t in range(good)}
+        wrong = [p for p in e.pairs.values() if p.status in ("similar", "different")
+                 and {p.a[0], p.b[0]} <= fine and name(e._label(p.a)) == name(e._label(p.b))]
+        print(f"  seed {n}: {good} good, {bad} with holes; "
+              + ("; ".join(map(str, wrong)) or "no good ones marked as different"))
+        self.assertFalse(wrong)
+
     def one_round(self, n):
         rnd = random.Random(n)
         contents = []

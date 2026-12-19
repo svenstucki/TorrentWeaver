@@ -42,6 +42,12 @@ class Want:
 
     missing: list                 # [(a, b)]
     members: list                 # [(Source, File)]
+    useless: dict = field(default_factory=dict)  # (source key, file index) -> RangeSet not to ask it for
+
+    def asks(self, src, f):
+        """The missing ranges that this member may supply."""
+        skip = self.useless.get((src.key, f.index))
+        return [r for a, b in self.missing for r in (skip.outside(a, b) if skip else [(a, b)])]
 
 
 def priority(sources):
@@ -75,7 +81,7 @@ class Plan:
             for src, _ in want.members:
                 self._sources[src.key] = src
             for a, b in want.missing:
-                self._split(base + n, a, b, want.members)
+                self._split(base + n, a, b, want)
         self._wants += len(wants)
         fresh = range(first, len(self._length))
         rarity = {i: self._rarity(i) for i in fresh}
@@ -93,15 +99,20 @@ class Plan:
                     self._picked[c] = min(self._picked[c], rarity[i])
         return unsourced
 
-    def _split(self, owner, a, b, members):
+    def _split(self, owner, a, b, want):
         """Cut [a, b) at every member's piece boundaries."""
         cuts = {a, b}
-        for src, f in members:
+        for src, f in want.members:
             pl = src.meta.piece_length
             cuts.update(range(a + (pl - (f.offset + a) % pl), b, pl))
+        for skip in want.useless.values():
+            cuts.update(x for r in skip.inside(a, b) for x in r)
         cuts = sorted(cuts)
         for x, y in zip(cuts, cuts[1:]):
-            choices = [(src, (f.offset + x) // src.meta.piece_length) for src, f in members]
+            choices = [(src, (f.offset + x) // src.meta.piece_length) for src, f in want.members
+                       if not ((skip := want.useless.get((src.key, f.index))) and skip.contains(x, y))]
+            if not choices:
+                continue
             if any(src.have[p] for src, p in choices):
                 continue    # on its way into the store already
             choices = list(dict.fromkeys((src.key, p) for src, p in choices))

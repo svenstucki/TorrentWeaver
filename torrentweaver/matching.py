@@ -10,6 +10,10 @@ Evidence comes in three strengths:
   the other torrent's piece hashes. That needs no peers in the other swarm. It
   is how candidates are confirmed or rejected, and it keeps running for
   confirmed pairs, so a wrong match is caught rather than trusted.
+
+Some torrents were made from an incomplete download, and have zeros where the
+rest was missing. Such a *hole* makes a file similar at best, but says nothing
+about the data around it, so it doesn't count as a failed sample.
 """
 
 from collections import defaultdict
@@ -27,6 +31,11 @@ DIFFERENT = "different"
 LINK_SCORE = 3.0
 # failed samples, with none passing, before a pair is dropped
 MAX_FAILURES = 12
+# ... or that many times more if one has holes: whole stretches may be damaged
+HOLE_PATIENCE = 4
+# differing bytes, all of them zero on one side, that make a hole
+HOLE_SIZE = 1024
+HOLE = "has zeros where the other has data"
 # same-size partners worth considering per file and torrent
 MAX_PARTNERS = 4
 
@@ -34,7 +43,7 @@ MAX_PARTNERS = 4
 class Pair:
     """The relation between two files, (torrent, file index) each."""
 
-    __slots__ = ("a", "b", "status", "score", "passed", "failed", "evidence", "bad")
+    __slots__ = ("a", "b", "status", "score", "passed", "failed", "evidence", "bad", "doubted")
 
     def __init__(self, a, b, status=CANDIDATE, score=0.0, passed=0, failed=0, evidence="", bad=()):
         self.a, self.b = a, b
@@ -44,13 +53,42 @@ class Pair:
         self.failed = failed
         self.evidence = evidence
         self.bad = RangeSet(bad)  # byte ranges known to differ
+        # Data from the other's storage failed a hash, but it wasn't all the
+        # other's own. Not a verdict, just no longer planned as one file.
+        self.doubted = False
 
     def other(self, end):
         return self.b if end == self.a else self.a
 
     @property
     def linked(self):
-        return self.status == CANDIDATE and not self.failed and self.score >= LINK_SCORE
+        return self.status == CANDIDATE and not self.suspect and self.score >= LINK_SCORE
+
+    @property
+    def suspect(self):
+        """Is there any sign that the files are not the same?"""
+        return bool(self.status in (SIMILAR, DIFFERENT) or self.failed or self.bad or self.doubted)
+
+    @property
+    def agrees(self):
+        """Does all of the evidence say they are the same? A similar pair
+        like that is only kept apart because of others in the same slots."""
+        return bool(self.passed) and not self.failed and not self.bad
+
+    @property
+    def settled(self):
+        """Do the torrents' own hashes prove them the same?"""
+        return self.status == SAME and self.evidence.endswith(("merkle root", "identical piece hashes"))
+
+    @property
+    def holed(self):
+        """The end that has a hole, if one is known to."""
+        if self.evidence.endswith(HOLE):
+            return self.a if self.evidence.startswith("the first") else self.b
+
+    def add_hole(self, end, a, b):
+        self.bad.add(a, b)
+        self.evidence = f"the {'first' if end == self.a else 'second'} {HOLE}"
 
     @property
     def usable(self):
@@ -94,10 +132,35 @@ def compare_hashes(m1, f1, m2, f2):
     return DIFFERENT, "different piece hashes", []
 
 
+def find_holes(m1, f1, m2, f2):
+    """Where hashes alone show one of two same-size files to be zeros, and the
+    other not. Returns the holes of the first and those of the second."""
+    def holes(m, f, n, g):
+        zeros = m.zeros(f)
+        out = RangeSet()
+        if zeros and n.has_v1:
+            inner = n.interior_pieces(g)
+            for a, b in zeros:
+                for p in n.pieces(g, a, b):
+                    x, y = n.piece_range(g, p)
+                    if a <= x and y <= b and p in inner and p not in n.zero_pieces:
+                        out.add(x, y)
+        return out
+    return holes(m1, f1, m2, f2), holes(m2, f2, m1, f1)
+
+
 def _same_tail(m1, p1, m2, p2):
     def size(m, p):
         return min(m.piece_length, m.total_size - p * m.piece_length)
     return size(m1, p1) == size(m2, p2)
+
+
+def note_holes(pair, m1, f1, m2, f2):
+    """Record what find_holes() finds. Returns whether there was anything."""
+    for end, holes in zip((pair.a, pair.b), find_holes(m1, f1, m2, f2)):
+        for a, b in holes:
+            pair.add_hole(end, a, b)
+    return bool(pair.bad)
 
 
 def name_score(f1, f2, unique):
@@ -147,7 +210,9 @@ def find_pairs(k1, m1, k2, m2):
                 score = name_score(f1, f2, unique)
                 a, b = (k1, f1.index), (k2, f2.index)
                 if verdict is None:
-                    found.append(Pair(a, b, CANDIDATE, score, evidence="same size"))
+                    pair = Pair(a, b, CANDIDATE, score, evidence="same size")
+                    note_holes(pair, m1, f1, m2, f2)
+                    found.append(pair)
                 elif verdict[0] != DIFFERENT:
                     found.append(Pair(a, b, verdict[0], score + 10, evidence=verdict[1], bad=verdict[2]))
             found.sort(key=lambda p: -p.score)

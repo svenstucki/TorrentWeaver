@@ -404,6 +404,111 @@ class NotTheSame(Complementary):
         self.assertTrue(self.run_until(lambda: e.done, 40), e.snapshot())
         self.assertEqual((root / "A/song.mp3").read_bytes(), one)
 
+    def holed(self, hole, piece):
+        """A movie, a good helper, and one published from an incomplete
+        download, with zeros for what was missing. Only the good helper has
+        the last part, in the middle of that hole."""
+        movie = noise(4096 * KiB, 1)
+        a, b = hole
+        bad = movie[:a] + bytes(b - a) + movie[b:]
+        t1, c1 = self.torrent({"A/film.mkv": movie}, 32 * KiB)
+        t2, c2 = self.torrent({"B/film.mkv": movie}, 512 * KiB)
+        t3, c3 = self.torrent({"C/film.mkv": bad}, piece)
+        s1, _ = self.seed(t1, c1, {"A/film.mkv": [(1600 * KiB, 1700 * KiB)]})
+        first, _ = self.seed(t2, c2, {"B/film.mkv": [(512 * KiB, 4096 * KiB)]})
+        last, _ = self.seed(t2, c2, {"B/film.mkv": [(0, 1536 * KiB), (2048 * KiB, 4096 * KiB)]})
+        s3, _ = self.seed(t3, c3)
+        root = self.job()
+        k1 = self.add(root, t1)
+        k2, k3 = (self.add(root, t, role="contributor") for t in (t2, t3))
+        e = self.start(root)
+        pairs = {frozenset((x[0], y[0])): p for (x, y), p in e.pairs.items()}
+        return movie, root, e, (k1, k2, k3), (s1, first, last, s3), pairs
+
+    def test_holes_are_blamed_on_the_right_torrent(self):
+        for piece, hole in ((64, (1024, 2560)), (1024, (1100, 1950))):
+            with self.subTest(piece=piece):
+                self.tearDown()
+                self.setUp()
+                movie, root, e, (k1, k2, k3), (s1, first, last, s3), pairs = \
+                    self.holed([x * KiB for x in hole], piece * KiB)
+                # the good helper joins the one with the hole before we know better
+                self.connect(k2, first)
+                self.connect(k3, s3)
+                self.run_until(lambda: False, 4)
+                self.connect(k1, s1)
+                self.run_until(lambda: False, 3)
+                self.connect(k2, last)
+                ok = self.run_until(lambda: e.done, 20)
+                self.assertTrue(ok, (e.pairs, e.unsourced))
+                self.assertNotIn(pairs[frozenset((k1, k2))].status, (SIMILAR, DIFFERENT), e.pairs)
+                self.assertEqual(pairs[frozenset((k1, k3))].status, SIMILAR)
+                self.assertEqual((root / "A/film.mkv").read_bytes(), movie)
+                self.stop()
+                self.check_disk(root)
+
+    def test_holes_are_not_asked_for(self):
+        """The hashes tell which pieces are only zeros. They are no use to a file that has data there."""
+        movie = noise(2048 * KiB, 1)
+        hole = 512 * KiB, 1536 * KiB
+        t1, c1 = self.torrent({"A/film.mkv": movie}, 32 * KiB)
+        t2, c2 = self.torrent({"B/film.mkv": movie[:hole[0]] + bytes(1024 * KiB) + movie[hole[1]:]}, 128 * KiB)
+        s1, _ = self.seed(t1, c1, {"A/film.mkv": [(256 * KiB, 1700 * KiB)]})
+        s2, _ = self.seed(t2, c2)
+        root = self.job()
+        k1, k2 = self.add(root, t1), self.add(root, t2, role="contributor")
+        e = self.start(root)
+        self.connect(k1, s1)
+        self.connect(k2, s2)
+        slot = e.slots[e.torrents[k1].slots[0]]
+        self.assertTrue(self.run_until(lambda: slot.ranges.total == 1024 * KiB, 20), list(slot.ranges))
+        self.run_until(lambda: False, 2)
+        self.assertEqual(list(slot.ranges), [(0, hole[0]), (hole[1], 2048 * KiB)])
+        helper = e.torrents[k2]
+        self.assertEqual(len(helper.meta.zero_pieces), 8)
+        self.assertFalse([p for p in helper.meta.zero_pieces if helper.have[p] or helper.priorities[p]])
+        self.assertIn(helper.swarm, (None, (0, 0)))     # the zeros don't count as available
+        (pair,) = e.pairs.values()
+        self.assertEqual((pair.status, pair.holed), (SIMILAR, pair.a if pair.a[0] == k2 else pair.b))
+
+    def test_holes_do_not_make_files_different(self):
+        one, two = noise(700_000, 1), noise(700_000, 2)
+        t1, _ = self.torrent({"A/data.bin": one}, 64 * KiB)
+        t2, _ = self.torrent({"B/data.bin": two}, 32 * KiB)
+        root = self.job()
+        self.add(root, t1), self.add(root, t2)
+        e = self.start(root)
+        (pair,) = e.pairs.values()
+        for n in range(100):
+            e._contradicts(pair, n * 5000, n * 5000 + 5000, pair.b)
+        self.assertEqual((pair.status, pair.usable, pair.linked), (CANDIDATE, True, False))
+        for n in range(100):
+            e._contradicts(pair, n * 5000, n * 5000 + 5000)
+        self.assertEqual(pair.status, DIFFERENT)        # other differences do
+
+    def test_saved_verdicts_are_checked_again(self):
+        """Earlier versions could blame a file for what another one had."""
+        for judged in (False, True):
+            with self.subTest(judged=judged):
+                self.tearDown()
+                self.setUp()
+                movie, t1, t2, s1, s2 = self.setup_two()
+                root = self.job()
+                k1, k2 = self.add(root, t1), self.add(root, t2, role="contributor")
+                self.start(root)
+                self.stop()
+                db = Database(root / STATE_DIR / "state.db")
+                db.conn.execute("UPDATE pairs SET status='different', failed=12, bad=?, evidence='12 samples differ'",
+                                (f"[[0, {len(movie)}]]",))
+                if not judged:
+                    db.conn.execute("DELETE FROM meta WHERE key='judgement'")
+                db.close()
+                e = self.start(root)
+                self.connect(k1, s1)
+                self.connect(k2, s2)
+                # (a verdict of this version stands)
+                self.assertEqual(self.run_until(lambda: e.done, 4 if judged else 30), not judged, e.pairs)
+
     def test_zeros_prove_nothing(self):
         # Different disk images that share a long run of zeros.
         one = noise(300_000, 1) + bytes(600_000) + noise(300_000, 2)

@@ -47,6 +47,20 @@ void sync_fd(int fd, std::string const& path)
 
 } // anonymous namespace
 
+difference compare(char const* a, char const* b, std::size_t const size)
+{
+	difference d;
+	for (std::size_t i = 0; i < size; ++i)
+	{
+		if (a[i] == b[i]) continue;
+		if (d.count++ == 0) d.first = i;
+		d.last = i + 1;
+		d.zeros_a += a[i] == 0;
+		d.zeros_b += b[i] == 0;
+	}
+	return d;
+}
+
 bool looks_informative(char const* buf, std::size_t const size)
 {
 	std::set<std::string> seen;
@@ -669,6 +683,15 @@ void store::set_slot_ranges(int const id, std::vector<range> const& r)
 	range_set s;
 	for (auto const& x : r) s.add(x.first, x.second);
 	get_slot(id).verified = std::move(s);
+}
+
+std::string store::read_piece(int const key, int const piece)
+{
+	std::lock_guard<std::mutex> l(m_mutex);
+	torrent const& t = get_torrent(key);
+	std::string ret(std::size_t(t.piece_size(piece)), '\0');
+	if (!read_locked(t, piece, 0, ret.data(), int(ret.size()))) ret.clear();
+	return ret;
 }
 
 std::string store::read_slot(int const id, std::int64_t const offset, int const len)

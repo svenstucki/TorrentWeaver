@@ -26,7 +26,8 @@ from pathlib import Path
 
 from . import _native
 from .db import Database
-from .matching import (CANDIDATE, DIFFERENT, MAX_FAILURES, SAME, SIMILAR, Pair, find_pairs)
+from .matching import (CANDIDATE, DIFFERENT, HOLE_PATIENCE, HOLE_SIZE, MAX_FAILURES, SAME, SIMILAR, Pair,
+                       compare_hashes, find_pairs, note_holes)
 from .metainfo import BLOCK, Metainfo, merkle_root
 from .planner import Plan, Source, Want
 from .ranges import RangeSet
@@ -34,6 +35,9 @@ from .ranges import RangeSet
 log = logging.getLogger("torrentweaver")
 
 STATE_DIR = ".torrentweaver"
+
+# Goes up when pairs need to be judged again, because earlier verdicts can be wrong.
+JUDGEMENT = 2
 
 # Tuned for staying connected to few, slow, unreliable peers for a long time.
 SETTINGS = {
@@ -109,13 +113,15 @@ class Torrent:
     def target(self):
         return self.role == "target"
 
-    def proven(self, idx):
-        """Byte ranges of a file covered by pieces this torrent verified."""
+    def proven(self, idx, a=0, b=None):
+        """Which of the bytes [a, b) of a file this torrent verified itself."""
         f = self.meta.files[idx]
+        b = f.size if b is None else b
         out = RangeSet()
-        for p in self.meta.pieces(f):
+        for p in self.meta.pieces(f, a, b):
             if self.have[p]:
-                out.add(*self.meta.piece_range(f, p))
+                x, y = self.meta.piece_range(f, p)
+                out.add(max(a, x), min(b, y))
         return out
 
 
@@ -161,6 +167,7 @@ class Engine:
         self.pairs_of = defaultdict(list)   # (torrent key, file index) -> [Pair]
         self.next_slot = 1
         self.fresh = {}                     # slot id -> RangeSet to look at
+        self.regroup = True                 # files moved, so others may fit together now
         self.delayed = deque()              # (time, function)
         self.plan_at = 0.0
         self.plan_cost = 0.0
@@ -236,6 +243,9 @@ class Engine:
         for s in suspects:
             log.warning("%s changed on disk since the last run; checking it again", s.path)
             self._recheck(s)
+        if self.db.get("judgement", 1) < JUDGEMENT:
+            self._judge_again()
+            self.db.set("judgement", JUDGEMENT)
 
     def _file_state(self, s, mtime_ns):
         """Is a slot's file still what it was at the last checkpoint?"""
@@ -385,6 +395,35 @@ class Engine:
             log.info("%s: %s", t.meta.name,
                      ", ".join(f"{n} {what} matches" for what, n in sorted(counts.items())))
 
+    def _judge_again(self):
+        """Forget verdicts that came from data. What is on disk is compared
+        again anyway when we start, so this costs time but no downloads."""
+        wrong = []
+        for pair in self.pairs.values():
+            (ta, fa), (tb, fb) = ((self.torrents[k], self.torrents[k].meta.files[i]) for k, i in (pair.a, pair.b))
+            if pair.settled or compare_hashes(ta.meta, fa, tb.meta, fb) is not None:
+                continue
+            shared = ta.slots[fa.index] == tb.slots[fb.index]
+            if not shared:
+                pair.status, pair.evidence = CANDIDATE, "same size"
+                pair.passed = pair.failed = 0
+                pair.bad = RangeSet()
+            if note_holes(pair, ta.meta, fa, tb.meta, fb) and shared:
+                pair.status = SIMILAR
+                wrong.append(pair)
+        for pair in wrong:
+            k, i = end = pair.holed
+            s = self.slots[self.torrents[k].slots[i]]
+            if pair.other(end) in s.members:
+                self._evict(s, {end})
+
+    def _pair(self, x, y):
+        pair = self.pairs.get((x, y)) or self.pairs.get((y, x))
+        if pair is None:
+            pair = Pair(x, y, evidence="same size")
+            self._add_pair(pair)
+        return pair
+
     def _add_pair(self, pair):
         self.pairs[pair.a, pair.b] = pair
         self.pairs_of[pair.a].append(pair)
@@ -490,8 +529,9 @@ class Engine:
         if kind == "conflict":
             # The piece passed t's hash, yet differs from bytes another torrent
             # verified. Both are right, so these are different files.
-            for idx in files:
-                self._split(t, idx, piece, "verified data differs")
+            with self._exclusive():
+                for idx in files:
+                    self._conflict(t, idx, piece)
             self.store.commit(t.key, piece)
         elif kind == "lost":
             log.warning("%s: data of piece %d went missing; reloading the torrent", t.meta.name, piece)
@@ -612,6 +652,9 @@ class Engine:
     def _share(self, budget=0.3):
         """Offer newly verified ranges to every torrent that may use them."""
         deadline = time.monotonic() + budget
+        if self.regroup:
+            self.regroup = False
+            self._reunite()
         while self.fresh and time.monotonic() < deadline:
             sid = next(iter(self.fresh))
             ranges = self.fresh[sid]
@@ -624,7 +667,7 @@ class Engine:
             b = min(b, a + (64 << 20))      # stay responsive on big files
             ranges.remove(a, b)
             if self._compare(s, a, b):
-                continue        # merged; all of the result was queued again
+                continue
 
             ends = set(s.members)
             for end in s.members:
@@ -698,58 +741,86 @@ class Engine:
                 if alt:
                     self._passed(t, piece, alt, informative)
                 return True
+            t.ambiguous.setdefault(piece, set()).add(signature)
             if not alt:
                 self._dispute(t, piece)
                 return False
-            t.ambiguous.setdefault(piece, set()).add(signature)
-            if len(alt) == 1 and not certain:
-                (idx, sid), = alt.items()
-                self._failed(t, piece, idx, sid)
+            self._failed(t, piece, alt, certain)
         return False
+
+    def _verifiers(self, s, a, b, but=None):
+        """Who verified the bytes [a, b) of a slot: {end: the ranges}.
+
+        Files in one slot are taken to be the same, which can turn out wrong.
+        So evidence is only held against, or in favour of, these.
+        """
+        out = {}
+        for end in s.members:
+            if end != but and (proven := self.torrents[end[0]].proven(end[1], a, b)):
+                out[end] = proven
+        return out
 
     def _compare(self, s, a, b):
         """Compare newly verified bytes with those of candidates for this file.
 
         Hashing one torrent's data against another's pieces only says something
         about pieces the other still lacks. If both already have the stretch,
-        the bytes themselves are the evidence. Returns whether slots merged.
+        the bytes themselves are the evidence. Returns whether slots changed;
+        the stretch is queued again then.
         """
-        for end in list(s.members):
-            for pair in self.pairs_of[end]:
-                key, idx = pair.other(end)
-                o = self.slots[self.torrents[key].slots[idx]]
-                if pair.status != CANDIDATE or o is s:
+        others = {self.torrents[k].slots[i] for end in s.members for pair in self.pairs_of[end]
+                  if pair.status == CANDIDATE for k, i in (pair.other(end),)}
+        for sid in others - {s.id}:
+            o = self.slots[sid]
+            ours_by = {end: self.torrents[end[0]].proven(end[1], a, b) for end in s.members}
+            theirs_by = {end: self.torrents[end[0]].proven(end[1], a, b) for end in o.members}
+            chunks = ((x, min(x + BLOCK, hi)) for lo, hi in o.ranges.inside(a, b)
+                      for u, v in s.ranges.inside(lo, hi) for x in range(u, v, BLOCK))
+            # (two files of one torrent may well be in different slots)
+            undecided = {self._pair(m, n): (r, q) for m, r in ours_by.items() if r
+                         for n, q in theirs_by.items() if q and m[0] != n[0]}
+            for x, y in islice(chunks, 1024):
+                undecided = {p: by for p, by in undecided.items() if p.status == CANDIDATE}
+                if not undecided:
+                    break
+                pairs = [p for p, (r, q) in undecided.items()
+                         if r.contains(x, y) and q.contains(x, y) and not p.bad.inside(x, y)]
+                if not pairs:
                     continue
-                chunks = ((x, min(x + BLOCK, hi)) for lo, hi in o.ranges.inside(a, b)
-                          for x in range(lo, hi, BLOCK))
-                for x, y in islice(chunks, 1024):
-                    if pair.bad.inside(x, y):
-                        continue
-                    ours, theirs = (self.store.read_slot(i, x, y - x) for i in (s.id, o.id))
-                    if ours != theirs:
-                        differ = [i for i in range(y - x) if ours[i] != theirs[i]]
-                        self._contradicts(pair, x + differ[0], x + differ[-1] + 1)
-                        break
-                    if y - x >= min(BLOCK, s.size) and _native.informative(ours):
-                        if self._supports(pair, "both verified the same data"):
-                            self._confirm([pair])
-                            return True
-                        break
+                ours, theirs = (self.store.read_slot(i, x, y - x) for i in (s.id, o.id))
+                first, last, count, zeros, other_zeros = _native.compare(ours, theirs)
+                if count:
+                    hole = count >= HOLE_SIZE and count in (zeros, other_zeros)
+                    for p in pairs:
+                        end = p.a if (p.a in s.members) == (count == zeros) else p.b
+                        self._contradicts(p, x + first, x + last, end if hole else None)
+                        if not hole:
+                            del undecided[p]    # one sample per stretch; a hole isn't any
+                elif y - x >= min(BLOCK, s.size) and _native.informative(ours):
+                    merge = [p for p in pairs if self._supports(p, "both verified the same data")]
+                    if merge:
+                        self._confirm(merge)
+                        if s.id in self.slots:
+                            self._look_at(s.id, a, b)   # other files may have moved out
+                        return True
         return False
-
-    def _pairs_into(self, t, idx, sid):
-        return [p for p in self.pairs_of[t.key, idx] if p.usable
-                and self.slots[sid].members & {p.other((t.key, idx))}]
 
     def _passed(self, t, piece, alt, informative):
         """A piece passed t's hash using bytes other torrents verified."""
         merge = []
         for f, off, n in t.meta.segments(piece):
-            if f.index not in alt:
+            # a few bytes, or a run of zeros, would fit many files
+            if f.index not in alt or not informative or n < min(BLOCK, f.size):
                 continue
-            for pair in self._pairs_into(t, f.index, alt[f.index]):
-                # a few bytes, or a run of zeros, would fit many files
-                if not informative or n < min(BLOCK, f.size):
+            s = self.slots[alt[f.index]]
+            used = RangeSet(self.slots[t.slots[f.index]].ranges.outside(off, off + n))
+            for end, proven in self._verifiers(s, off, off + n).items():
+                mine = [r for a, b in used for r in proven.inside(a, b)]
+                if end[0] == t.key or sum(b - a for a, b in mine) < min(BLOCK, f.size):
+                    continue
+                pair = self._pair((t.key, f.index), end)
+                if pair.status == CANDIDATE and not any(
+                        _native.informative(self.store.read_slot(s.id, a, b - a)) for a, b in mine):
                     continue
                 if self._supports(pair, "sampled data passes both torrents' hashes"):
                     merge.append(pair)
@@ -761,33 +832,61 @@ class Engine:
         pair.passed += 1
         if pair.status != CANDIDATE:
             return False
-        if pair.failed:
-            pair.status, pair.evidence = SIMILAR, "some sampled data matches"
+        if pair.failed or pair.bad:
+            self._similar(pair)
             return False
-        pair.status, pair.evidence = SAME, evidence
+        pair.status, pair.evidence, pair.doubted = SAME, evidence, False
         return True
 
-    def _contradicts(self, pair, a, b):
-        """Count a difference, known to lie in bytes [a, b)."""
+    def _similar(self, pair, evidence="some sampled data matches"):
+        pair.status = SIMILAR
+        pair.passed = max(pair.passed, 1)
+        if not pair.holed:
+            pair.evidence = evidence
+
+    def _differ(self, pair, evidence):
+        """The files are not the same, but it isn't known where they differ."""
         pair.failed += 1
-        pair.bad.add(a, b)
-        if pair.passed or pair.status == SIMILAR:
-            pair.status = SIMILAR
-        elif pair.failed >= MAX_FAILURES:
+        self._similar(pair, evidence)
+
+    def _contradicts(self, pair, a, b, hole=None, evidence="some sampled data matches"):
+        """The files differ within [a, b). `hole` is the end with only zeros there."""
+        if hole:
+            pair.add_hole(hole, a, b)
+        else:
+            pair.bad.add(a, b)
+            pair.failed += 1
+        if pair.passed or pair.status in (SAME, SIMILAR):
+            self._similar(pair, evidence)
+        elif pair.failed >= MAX_FAILURES * (HOLE_PATIENCE if any(
+                p.holed == end for end in (pair.a, pair.b) for p in self.pairs_of[end]) else 1):
             pair.status = DIFFERENT
             pair.evidence = f"{pair.failed} samples differ"
         self.plan_at = 0
 
     def _confirm(self, pairs):
-        log.info("confirmed %s", ", ".join(f"{self._label(p.a)} = {self._label(p.b)}" for p in pairs))
         with self._exclusive():
             self._merge(pairs)
+        for p in pairs:
+            if p.status == SAME:
+                log.info("confirmed %s = %s", self._label(p.a), self._label(p.b))
 
-    def _failed(self, t, piece, idx, sid):
-        """Verified bytes from sid are definitely not what t has there."""
-        a, b = t.meta.piece_range(t.meta.files[idx], piece)
-        for pair in self._pairs_into(t, idx, sid):
-            self._contradicts(pair, a, b)
+    def _failed(self, t, piece, alt, certain):
+        """A piece failed t's hash with bytes from other slots."""
+        for idx, sid in alt.items():
+            f = t.meta.files[idx]
+            a, b = t.meta.piece_range(f, piece)
+            s, me = self.slots[sid], (t.key, idx)
+            for end in s.members:
+                if end[0] != t.key:
+                    self._pair(me, end).doubted = True
+            self.plan_at = 0
+            if len(alt) > 1 or certain or self.slots[t.slots[idx]].ranges.inside(a, b):
+                continue    # something else in the piece could be what is wrong
+            for end, proven in self._verifiers(s, a, b).items():
+                if end[0] != t.key and proven.contains(a, b):
+                    zeros = not any(self.store.read_slot(sid, a, b - a))
+                    self._contradicts(self._pair(me, end), a, b, end if zeros else None)
 
     def _label(self, end):
         t = self.torrents[end[0]]
@@ -795,20 +894,130 @@ class Engine:
 
     def _dispute(self, t, piece):
         """Shared storage holds verified bytes that fail t's hash."""
-        split = False
-        for f, _, _ in t.meta.segments(piece):
-            split |= self._split(t, f.index, piece, "shared data fails its hash")
-        if not split:
-            # Nothing is shared, so the data on disk must have been damaged.
-            log.error("%s: piece %d fails its hash using only its own data", t.meta.name, piece)
+        with self._exclusive():
+            if t.have[piece]:
+                return
+            by = {}         # file index -> who verified its part of the piece
+            holed = defaultdict(set)    # file index -> whose part has a run of zeros
+            for f, off, n in t.meta.segments(piece):
+                me = (t.key, f.index)
+                s = self.slots[t.slots[f.index]]
+                by[f.index] = ends = self._verifiers(s, off, off + n, but=me)
+                if t.meta.zeros(f):
+                    continue    # t is the one with holes
+                for end, proven in ends.items():
+                    if self.torrents[end[0]].target:
+                        continue
+                    alone = proven.copy()
+                    for other, r in ends.items():
+                        if other != end:
+                            for a, b in r:
+                                alone.remove(a, b)
+                    if any(y - x >= HOLE_SIZE and not any(self.store.read_slot(s.id, x, y - x))
+                           for a, b in alone for x in range(a, b, BLOCK) for y in (min(x + BLOCK, b),)):
+                        holed[f.index].add(end)
+            if not any(by.values()):
+                # Nothing is shared, so the data on disk must have been damaged.
+                log.error("%s: piece %d fails its hash using only its own data", t.meta.name, piece)
+                return
+            why = "shared data fails its hash"
+            if holed:
+                # The likeliest culprits by far. If it wasn't them, we'll be back.
+                for idx, ends in holed.items():
+                    for end in ends:
+                        self._differ(self._pair((t.key, idx), end), why)
+                    self._part(t, idx, ends, ends)
+            elif len(by) == 1:
+                (idx, ends), = by.items()
+                a, b = t.meta.piece_range(t.meta.files[idx], piece)
+                sure = {end for end, proven in ends.items() if proven.contains(a, b)}
+                for end in sure:
+                    self._contradicts(self._pair((t.key, idx), end), a, b, None, why)
+                for end in () if sure else ends:
+                    self._differ(self._pair((t.key, idx), end), why)
+                self._part(t, idx, sure or set(ends))
+            elif t.target:
+                # One of these files differs, but there is no telling which.
+                # Give t storage of its own for all, or it never gets the piece.
+                for idx, ends in by.items():
+                    for end in ends:
+                        self._differ(self._pair((t.key, idx), end), why)
+                    if ends:
+                        self._part(t, idx, set(ends))
+            # Any other torrent can do without this piece. What it says about
+            # the files will show in a piece that holds only one of them.
 
-    def _split(self, t, idx, piece, why):
-        """Stop sharing storage between t's file and the others in its slot."""
-        old = self.slots[t.slots[idx]]
-        if len(old.members) < 2:
-            return False
-        log.info("%s is not identical after all (%s); keeping it apart", self._label((t.key, idx)), why)
-        bad = t.meta.piece_range(t.meta.files[idx], piece)
+    def _conflict(self, t, idx, piece):
+        """A piece passed t's hash, but differs from what its slot has."""
+        me = (t.key, idx)
+        s = self.slots[t.slots[idx]]
+        f = t.meta.files[idx]
+        a, b = t.meta.piece_range(f, piece)
+        data = self.store.read_piece(t.key, piece)
+        if not data:
+            return
+        start = f.offset - piece * t.meta.piece_length      # of the file in the piece
+        found = defaultdict(lambda: [0, 0, 0, []])          # end -> differing bytes, zero here, there, ranges
+        for lo, hi in s.ranges.inside(a, b):
+            ends = self._verifiers(s, lo, hi, but=me)
+            for x in range(lo, hi, BLOCK):
+                y = min(x + BLOCK, hi)
+                first, last, count, zeros, other_zeros = _native.compare(
+                    data[start + x:start + y], self.store.read_slot(s.id, x, y - x))
+                if count:
+                    for end, proven in ends.items():
+                        if proven.inside(x + first, x + last):
+                            for i, n in enumerate((count, zeros, other_zeros)):
+                                found[end][i] += n
+                            found[end][3].append((x + first, x + last))
+        if not found:
+            # Something has changed since, or the store counts bytes as
+            # verified that nobody vouches for.
+            have = RangeSet(self.store.slot_ranges(s.id))
+            self.store.set_slot_ranges(s.id, [r for x, y in s.ranges for r in have.inside(x, y)])
+            return
+        holed = set()
+        for end, (count, zeros, other_zeros, ranges) in found.items():
+            hole = None
+            if count >= HOLE_SIZE and count in (zeros, other_zeros):
+                hole = me if count == zeros else end
+                holed.add(hole)
+            for x, y in ranges:
+                self._contradicts(self._pair(me, end), x, y, hole, "verified data differs")
+        self._part(t, idx, set(found), holed)
+
+    def _part(self, t, idx, others, holed=()):
+        """t's file and others in its slot are not the same: move some out.
+
+        Which of them the rest of the slot belongs with isn't known. It had
+        better not be the one with a hole, and better be the one we want.
+        """
+        me = (t.key, idx)
+        s = self.slots[t.slots[idx]]
+        if holed and me not in holed:
+            leave = set(holed)
+        elif not holed and t.target and not any(self.torrents[k].target for k, _ in others):
+            leave = set(others)
+        else:
+            leave = {me}
+        self._evict(s, leave)
+
+    def _evict(self, old, leave):
+        """Give some of the files in a slot storage of their own."""
+        # files that their hashes prove the same stay together
+        queue = list(leave)
+        while queue:
+            end = queue.pop()
+            for pair in self.pairs_of[end]:
+                other = pair.other(end)
+                if pair.settled and other in old.members and other not in leave:
+                    leave.add(other)
+                    queue.append(other)
+        stay = old.members - leave
+        if not stay:
+            return
+        log.info("%s is not identical to %s after all; keeping it apart",
+                 ", ".join(self._label(x) for x in sorted(leave)), self._label(min(stay)))
         with self._exclusive():
             # Pieces being assembled from the shared bytes must not lose them.
             for m, f in self._members(old):
@@ -819,70 +1028,131 @@ class Engine:
             self.next_slot += 1
             s = self.slots[sid] = Slot(sid, old.size, self._partial_path(sid))
             self.store.add_slot(sid, str(self.root / s.path), s.size, [])
-            s.ranges = t.proven(idx)
+            for k, i in leave:
+                s.ranges.update(self.torrents[k].proven(i))
             self.store.copy_ranges(old.id, sid, list(s.ranges))
-            self.store.map_file(t.key, idx, sid)
-            t.slots[idx] = sid
-            old.members.discard((t.key, idx))
-            s.members.add((t.key, idx))
+            for k, i in leave:
+                self.store.map_file(k, i, sid)
+                self.torrents[k].slots[i] = sid
+            old.members = stay
+            s.members = set(leave)
             before = old.ranges
             self._recompute(old)
             self.store.set_slot_ranges(old.id, list(old.ranges))
-            for end in old.members:
-                key = ((t.key, idx), end)
-                pair = self.pairs.get(key) or self.pairs.get(key[::-1])
-                if pair is None:
-                    pair = Pair(*key)
-                    self._add_pair(pair)
-                pair.status = SIMILAR
-                pair.evidence = why
-                pair.passed = max(pair.passed, 1)
-                pair.failed += 1
-                pair.bad.add(*bad)
+            for x in leave:
+                for y in stay:
+                    if x[0] != y[0] and (pair := self._pair(x, y)).status == SAME:
+                        self._similar(pair)
             if old.final and not old.complete:
                 self._unfinish(old)
             self._save_layout()
-        for a, b in before:
-            self._look_at(old.id, a, b)
-        for a, b in s.ranges:
-            self._look_at(sid, a, b)
+        for slot, ranges in ((old, before), (s, s.ranges)):
+            for a, b in ranges:
+                self._look_at(slot.id, a, b)
+        self.regroup = True
+        # what failed so far may have been the others' data
+        for t in self.torrents.values():
+            t.ambiguous.clear()
+        for end in leave | stay:
+            for pair in self.pairs_of[end]:
+                pair.doubted = False
         self.plan_at = 0
-        return True
+
+    def _reunite(self):
+        """Merge what was kept apart only because of files that have moved out since.
+
+        Nothing is moved out to make room here, or this could go on forever.
+        So the files we want come first, and those with holes last.
+        """
+        def order(pair):
+            ends = pair.a, pair.b
+            return (sum(any(p.holed == end for p in self.pairs_of[end]) for end in ends),
+                    not any(self.torrents[k].target for k, _ in ends))
+        for p in sorted((p for p in self.pairs.values() if p.status == SIMILAR and p.agrees), key=order):
+            slots = [self.slots[self.torrents[k].slots[i]] for k, i in (p.a, p.b)]
+            if p.status == SIMILAR and p.agrees and self._obstacle(*slots) is None:
+                p.status, p.evidence = SAME, "sampled data passes both torrents' hashes"
+                self._confirm([p])
 
     def _merge(self, pairs):
         """Give proven-identical files one slot. Runs inside _exclusive()."""
         stale = []
         for pair in pairs:
-            ends = [self.torrents[k].slots[i] for k, i in (pair.a, pair.b)]
-            if ends[0] == ends[1]:
-                continue
-            src, dst = sorted((self.slots[e] for e in ends),
-                              key=lambda s: (s.final, s.ranges.total, -s.id))
-            clash = self.store.merge_slots(src.id, dst.id)
-            if clash:
-                pair.status = SIMILAR
-                pair.evidence = "verified data differs"
-                pair.failed += 1
-                for a, b in clash:
-                    pair.bad.add(a, b)
-                continue
-            for k, i in src.members:
-                self.torrents[k].slots[i] = dst.id
-            dst.members |= src.members
-            before = dst.ranges.copy()
-            dst.ranges.update(src.ranges)
-            for a, b in dst.ranges:
-                self._look_at(dst.id, a, b)
-            if dst.final and before.total != dst.ranges.total:
-                dst.full_since = None
-            del self.slots[src.id]
-            self.fresh.pop(src.id, None)
-            stale.append(src)
+            while True:
+                ends = [self.slots[self.torrents[k].slots[i]] for k, i in (pair.a, pair.b)]
+                if ends[0] is ends[1]:
+                    break
+                src, dst = sorted(ends, key=lambda s: (s.final, s.ranges.total, -s.id))
+                if not self._make_compatible(pair, src, dst):
+                    self._similar(pair)
+                    break
+                clash = self.store.merge_slots(src.id, dst.id)
+                if clash:
+                    if self._clash(src, dst, *clash[0]):
+                        continue
+                    self._similar(pair)
+                    break
+                for k, i in src.members:
+                    self.torrents[k].slots[i] = dst.id
+                dst.members |= src.members
+                before = dst.ranges.copy()
+                dst.ranges.update(src.ranges)
+                for a, b in dst.ranges:
+                    self._look_at(dst.id, a, b)
+                if dst.final and before.total != dst.ranges.total:
+                    dst.full_since = None
+                del self.slots[src.id]
+                self.fresh.pop(src.id, None)
+                stale.append(src)
+                break
         self._save_layout()
         # only now does nothing on record refer to the old files
         for s in stale:
             self.store.remove_slot(s.id, True)
         self.plan_at = 0
+
+    def _make_compatible(self, pair, *slots):
+        """Two files are the same, but some in their slots may be known to
+        differ. Moves those out of the way, or returns False if it can't."""
+        while True:
+            known = self._obstacle(*slots)
+            if known is None:
+                return True
+            odd = known.holed
+            if not odd:
+                helpers = [x for x in (known.a, known.b) if not self.torrents[x[0]].target]
+                odd = helpers[0] if len(helpers) == 1 else None
+            if odd is None or odd in (pair.a, pair.b):
+                return False
+            s = self.slots[self.torrents[odd[0]].slots[odd[1]]]
+            self._evict(s, {odd})
+            if odd in s.members or not {pair.a, pair.b} <= slots[0].members | slots[1].members:
+                return False
+
+    def _obstacle(self, s, o):
+        """A pair with one file in each slot that is known to differ."""
+        return next((p for x in s.members for p in self.pairs_of[x] if p.other(x) in o.members
+                     and p.status in (SIMILAR, DIFFERENT) and not p.agrees), None)
+
+    def _clash(self, s, o, a, b):
+        """Two slots that were to be merged have verified different bytes in
+        [a, b). Returns whether that says anything about the files in them."""
+        told = False
+        for x in range(a, b, BLOCK):
+            y = min(x + BLOCK, b)
+            first, last, count, zeros, other_zeros = _native.compare(
+                self.store.read_slot(s.id, x, y - x), self.store.read_slot(o.id, x, y - x))
+            if not count:
+                continue
+            hole = count >= HOLE_SIZE and count in (zeros, other_zeros)
+            for m in self._verifiers(s, x + first, x + last):
+                for n in self._verifiers(o, x + first, x + last):
+                    pair = self._pair(m, n)
+                    self._contradicts(pair, x + first, x + last,
+                                      (m if count == zeros else n) if hole else None, "verified data differs")
+                    self._similar(pair, "verified data differs")
+                    told = True
+        return told
 
     # -- finishing files --------------------------------------------------------
 
@@ -932,7 +1202,10 @@ class Engine:
         root = merkle_root(self.store.slot_block_hashes(s.id))
         wrong = [(t, f) for t, f in members if f.root != root]
         for t, f in wrong:
-            self._split(t, f.index, t.meta.pieces(f)[0], "the whole-file hash differs")
+            me = (t.key, f.index)
+            for other in s.members - {me}:
+                self._differ(self._pair(me, other), "the whole-file hash differs")
+            self._evict(s, {me})
         if len(wrong) < len(members):
             s.proof = "whole-file v2 hash of " + next(t.meta.name for t, f in members if f.root == root)
         return bool(wrong)
@@ -1005,6 +1278,9 @@ class Engine:
             tb = set().union(*(torrents[s] for s in b))
             if ta & tb:
                 continue    # would equate two files of one torrent
+            if any(p.suspect and self.torrents[k].slots[i] in b for sid in a for end in self.slots[sid].members
+                   for p in self.pairs_of[end] for k, i in (p.other(end),)):
+                continue    # two of these are known to differ, so one link must be wrong
             a += b
             for sid in b:
                 group[sid] = a
@@ -1125,7 +1401,7 @@ class Engine:
         for want in wants:
             for src, f in want.members:
                 pieces = needed.setdefault(src.key, set())
-                for a, b in want.missing:
+                for a, b in want.asks(src, f):
                     pieces.update(p for p in src.meta.pieces(f, a, b) if not src.have[p])
         for key, src in sources.items():
             pieces = needed.get(key)
@@ -1155,12 +1431,36 @@ class Engine:
                     other = self.slots[self.torrents[k].slots[i]]
                     if other.id in group:
                         continue
-                    missing = [r for a, b in gaps for x, y in other.ranges.outside(a, b)
-                               for r in pair.bad.outside(x, y)]
+                    have, useless = self._worth_asking(end, other)
+                    missing = [r for a, b in gaps for r in have.outside(a, b)]
                     if missing:
                         out.append(Want(missing, [(sources[m], self.torrents[m].meta.files[j])
-                                                  for m, j in other.members]))
+                                                  for m, j in other.members], useless))
         return out
+
+    def _worth_asking(self, end, s):
+        """For a file and the slot of another like it: the data there that
+        may be of use, and per member of the slot what not to ask it for."""
+        known = {m: self.pairs.get((end, m)) or self.pairs.get((m, end)) for m in s.members}
+        known = {m: p for m, p in known.items() if p and (p.bad or p.doubted)}
+        if not known:
+            return s.ranges, {}
+        have, useless = RangeSet(), {}
+        for k, i in s.members:
+            t, pair = self.torrents[k], known.get((k, i))
+            proven = t.proven(i)
+            if pair is None:
+                have.update(proven)
+                continue
+            skip = useless[k, i] = pair.bad.copy()
+            if pair.holed == (k, i):
+                skip.update(t.meta.zeros(t.meta.files[i]))
+            if pair.doubted:
+                skip.update(proven)     # we have it, and it didn't help
+            else:
+                for a, b in proven:
+                    have.update(pair.bad.outside(a, b))
+        return have, useless
 
     def _learn_layers(self):
         """Pick up v2 piece hashes libtorrent got from peers (magnet links)."""

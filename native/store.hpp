@@ -72,6 +72,15 @@ struct event
 // chunks means runs of zeros or some other short repeating filler.
 bool looks_informative(char const* buf, std::size_t size);
 
+// How two equally long stretches differ.
+struct difference
+{
+	std::size_t first = 0, last = 0; // the differing bytes lie in [first, last)
+	std::size_t count = 0;
+	std::size_t zeros_a = 0, zeros_b = 0; // how many of them are zero on one side
+};
+difference compare(char const* a, char const* b, std::size_t size);
+
 struct digest
 {
 	bool covered = false;
@@ -115,6 +124,9 @@ public:
 	std::vector<range> slot_ranges(int id) const;
 	void set_slot_ranges(int id, std::vector<range> const& r);
 	std::string read_slot(int id, std::int64_t offset, int len);
+	// A piece as it would be hashed: staged data first, then verified data.
+	// Empty if some of it is missing.
+	std::string read_piece(int key, int piece);
 	void copy_ranges(int src, int dst, std::vector<range> const& ranges);
 
 	// Compares the bytes both slots have verified. If they agree, copies what
