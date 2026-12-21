@@ -54,12 +54,14 @@ Finished files appear under the target torrent's own names. Everything else is i
 pieces   swarm      download        upload  total rcvd  total sent  seeds  peers  role    torrent
  70.7%   12.0%     1.2 MiB/s     4.0 KiB/s     2.8 GiB    12.3 MiB      0      5  target  Film
  27.2%    0.0%         0 B/s       512 B/s    40.1 MiB     1.1 MiB      0      2  helper  Film.Remux
+peers with needed pieces: 3 connected, 9 away; 2 of 40 peers tried in other swarms had the torrent
 940.0 MiB not available in any swarm, 3 min left for the available pieces
 ```
 
 The ratio is what all torrents sent, divided by what they received, over all runs.
-The last line says how much of your files no connected peer has right now. `tw run`
-keeps looking for it. The time left covers the rest, at the current speed.
+The line below the torrents is about [finding peers](#peers). The last line says how
+much of your files no connected peer has right now. `tw run` keeps looking for it. The
+time left covers the rest, at the current speed.
 
 | Column | Meaning |
 |---|---|
@@ -94,7 +96,7 @@ max_download_speed = 5000
 # false: protocol overhead doesn't count towards the limits.
 rate_limit_ip_overhead = false
 
-# Upload for all torrents together whose connected peers have nothing you need.
+# Upload for all peers together that have nothing you need.
 unhelpful_upload_speed = 1
 ```
 
@@ -107,11 +109,11 @@ too, because acknowledging received data counts as upload: in tests, downloads r
 15 to 30 times the upload limit. With `rate_limit_ip_overhead = false` they are not
 held back, and the real upload is somewhat above the limit while downloading fast.
 
-Peers mainly upload to peers that upload to them. With `unhelpful_upload_speed`,
-torrents whose connected peers have nothing you still need (`swarm` is 0% or `-` in
-the status) share that upload limit, and the swarms that give get the rest. A torrent
-leaves the group as soon as one of its peers has something you need. Other programs
-on the same computer are exempt here too.
+Peers mainly upload to peers that upload to them. With `unhelpful_upload_speed`, all
+peers that have nothing you still need share that upload limit, and those that do have
+something get the rest. It takes about a second to find out what a new peer has, and
+a peer leaves the group when it gets something you need. Other programs on the same
+computer are exempt here too.
 
 `--max-up` and `--max-down` override the file for one run, and `--settings FILE` reads
 another file. A misspelt or invalid setting is an error. Changes take effect at the next
@@ -146,6 +148,9 @@ libtorrent's, is sent to trackers, peers, web seeds, the DHT or your router.
 - DHT messages carry no version. libtorrent has no setting for that, so
   `scripts/build.sh` applies a small patch from `patches/`.
 - The DHT is joined through commonly used servers instead of libtorrent's own.
+
+Peers can learn which torrents you combine, because `tw run` [tries the peers of one
+torrent in the swarms of the others](#peers). Private torrents are left out of this.
 
 This does not make you anonymous. Somebody who studies the traffic closely can still
 tell libtorrent by its behaviour, and local peer discovery announces your torrents'
@@ -201,6 +206,21 @@ boundary of every torrent. Each stretch has a rarity: the number of peers holdin
 across all swarms. The rarest go first, each to the piece that wastes the least.
 Inside a piece, only blocks missing from shared storage are requested.
 
+### Peers
+
+A rare piece may depend on one peer that is online now and then, so `tw run` keeps
+track of the peers that have pieces you need:
+
+- They are remembered for 30 days, across restarts. When one leaves, it is called back
+  within a minute, then less often, down to every ten minutes.
+- When there are too many connections, peers that have nothing you need are dropped
+  first. The only peer that has a piece is not dropped to make room for a new one.
+- Whoever shares one version of something often has another. Every peer is therefore
+  tried once a day in the swarms of your other torrents, ten peers every 30 seconds.
+  Private torrents don't take part, neither with their peers nor their swarms.
+- Torrents whose connected peers lack a piece you need look for peers in the DHT every
+  5 minutes, others every 15. Trackers are not asked more often than they want.
+
 ### What "complete" means
 
 The log line of each finished file names the evidence, and so does
@@ -233,8 +253,8 @@ They run real swarms on localhost, with seeds that use libtorrent's own storage 
 are missing chosen parts. `tests/test_random.py` compares random scenarios with what
 the swarms could supply in theory; `TW_ROUNDS=100 TW_SEED=1` runs more of them.
 
-One after the other they take about three and a half minutes. Most of that is
-waiting, so running the test files in parallel takes about a minute and a half:
+One after the other they take about eight minutes. Most of that is waiting, so
+running the test files in parallel takes about three:
 
 ```bash
 ls tests/test_*.py | sed 's|/|.|; s|\.py$||' | xargs -P 4 -n 1 .venv/bin/python -m unittest
@@ -244,12 +264,12 @@ ls tests/test_*.py | sed 's|/|.|; s|\.py$||' | xargs -P 4 -n 1 .venv/bin/python 
 
 | Path | Contents |
 |---|---|
-| `native/` | C++: shared storage, libtorrent disk backend, Python bindings |
+| `native/` | C++: shared storage, libtorrent disk backend, access to peers, Python bindings |
 | `patches/` | Changes to libtorrent, applied by the build script |
 | `scripts/build.sh` | Fetches the dependencies and builds |
 | `tw` | Runs the program with the project's own Python |
 | `torrentweaver/cli.py` | The `tw` commands and the status display |
-| `torrentweaver/engine.py` | Main loop: shared files, merging and splitting, saving the state |
+| `torrentweaver/engine.py` | Main loop: shared files, merging and splitting, peers, saving the state |
 | `torrentweaver/planner.py` | Which piece from which swarm |
 | `torrentweaver/matching.py` | Which files are the same |
 | `torrentweaver/metainfo.py` | Reading torrent metadata |

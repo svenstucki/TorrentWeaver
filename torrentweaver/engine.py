@@ -39,6 +39,21 @@ STATE_DIR = ".torrentweaver"
 # Goes up when pairs need to be judged again, because earlier verdicts can be wrong.
 JUDGEMENT = 2
 
+# Peers. Those that had pieces we need are remembered and called back, and
+# every peer is tried in the swarms of the other torrents too.
+PEER_SCAN = 1.0                 # seconds between looks at what connected peers have
+CALL_ROUND = 30.0               # seconds between rounds of calling peers
+CALL_GAP = 600.0                # longest wait between calls to a peer that is away
+CALLS = 50                      # calls per round
+REMEMBER = 30 * 86400           # forget a peer not seen for this long
+REMEMBERED = 500                # per torrent, the most valuable ones
+EMPTY_SCANS = 15                # scans without anything we need before forgetting it
+PROBES = 10                     # tries in other swarms per round
+LOOKS = 200                     # including peers that libtorrent knows there already
+PROBE_WAIT = 120.0              # time a tried peer gets to connect
+PROBE_AGAIN = 86400.0           # before trying the same peer and torrent again
+DHT_ROUND = 300.0               # DHT announces for torrents whose peers lack pieces we need
+
 # Tuned for staying connected to few, slow, unreliable peers for a long time.
 SETTINGS = {
     # Say nothing about who we are. See also plain_handshake in shared_disk.cpp
@@ -104,7 +119,8 @@ class Torrent:
         self.progress_at = 0.0
         self.sourced = False        # chosen pieces that a connected peer has
         self.swarm = None           # (pieces we need from it, how many connected peers hold)
-        self.unhelpful = False      # in the peer class of torrents that get little upload
+        self.needed = None          # 1 for each piece we may ask it for; None without any
+        self.scan = []              # connected peers, as the last scan saw them
         self.stalled_until = 0.0
         self.piece_watch = {}       # piece -> (blocks done, since)
         self.stalled_pieces = {}    # piece -> until
@@ -123,6 +139,19 @@ class Torrent:
                 x, y = self.meta.piece_range(f, p)
                 out.add(max(a, x), min(b, y))
         return out
+
+
+class Holder:
+    """A peer that had pieces we need from a torrent."""
+    __slots__ = ("seen", "held", "sole", "empty", "calls", "next_call")
+
+    def __init__(self, seen, held=0, sole=0):
+        self.seen = seen            # time.time() it last had some
+        self.held = held            # how many, and how many no other peer had
+        self.sole = sole
+        self.empty = 0              # scans since, connected, without anything we need
+        self.calls = 0              # calls since it was last connected
+        self.next_call = 0.0
 
 
 class Slot:
@@ -160,6 +189,10 @@ class Engine:
         self.stall_retry = stall_retry
         self.checkpoint_interval = checkpoint_interval
         self.peers = list(peers)            # (ip, port) to try for every torrent
+        self.holders = {}                   # (torrent key, ip, port) -> Holder
+        self.probed = {}                    # (torrent key, ip, port) -> when to try again
+        self.probing = {}                   # (torrent key, ip, port) -> when to give up
+        self.probe_stats = [0, 0]           # peers tried in other swarms, and found there
 
         self.torrents = {}
         self.slots = {}
@@ -179,7 +212,7 @@ class Engine:
         self.session = None
         self._load()
         self.session = _native.Session({**SETTINGS, **(settings or {})}, self.store, limit_loopback)
-        # one upload limit for all torrents whose peers have nothing we need
+        # one upload limit for all peers that have nothing we need
         self.unhelpful_class = self.session.create_peer_class("unhelpful", unhelpful_upload) \
             if unhelpful_upload else None
         for t in list(self.torrents.values()):
@@ -187,8 +220,9 @@ class Engine:
                 self._set_up(t)     # the last run stopped before getting to it
             self._start(t)
         self._read_new_torrents()
-        if self.peers:
-            self._later(30, self._call_peers)
+        self._later(PEER_SCAN, self._scan_peers)
+        self._later(5, self._call_peers)
+        self._later(60, self._dht_round)
 
     # -- loading and saving ---------------------------------------------------
 
@@ -216,6 +250,10 @@ class Engine:
             t.slots = mapping[t.key]
             for idx, sid in t.slots.items():
                 self.slots[sid].members.add((t.key, idx))
+        since = time.time() - REMEMBER
+        for r in self.db.rows("SELECT * FROM peers WHERE seen > ?", since):
+            if r["torrent"] in self.torrents:
+                self.holders[(r["torrent"], r["ip"], r["port"])] = Holder(r["seen"], r["held"], r["sole"])
         for r in self.db.rows("SELECT * FROM pairs"):
             self._add_pair(Pair((r["at"], r["af"]), (r["bt"], r["bf"]), r["status"], r["score"],
                                 r["passed"], r["failed"], r["evidence"], json.loads(r["bad"])))
@@ -468,6 +506,9 @@ class Engine:
             c.executemany("INSERT INTO pairs VALUES (?,?,?,?,?,?,?,?,?,?)", [
                 (*p.a, *p.b, p.status, p.score, p.passed, p.failed, p.evidence, json.dumps(list(p.bad)))
                 for p in self.pairs.values()])
+            c.execute("DELETE FROM peers")
+            c.executemany("INSERT INTO peers VALUES (?,?,?,?,?,?)", [
+                (*where, h.seen, h.held, h.sole) for where, h in self._most_valuable()])
 
     def checkpoint(self):
         with self._exclusive():
@@ -549,14 +590,117 @@ class Engine:
         for ip, port in peers:
             self.session.connect_peer(t.key, ip, port)
 
-    def _call_peers(self):
-        # libtorrent gives up on peers after enough failures; these are wanted
+    # -- peers ----------------------------------------------------------------
+
+    def _scan_peers(self):
+        """Note which connected peers have pieces we need. Those that have none
+        share the small upload limit."""
+        began, wall = time.monotonic(), time.time()
+        cls = -1 if self.unhelpful_class is None else self.unhelpful_class
         for t in self.torrents.values():
-            connected = set(self.session.peers(t.key))
-            for ip, port in self.peers:
-                if (ip, port) not in connected:
-                    self.session.connect_peer(t.key, ip, port)
-        self._later(30, self._call_peers)
+            if not t.meta:
+                continue
+            try:
+                t.scan = self.session.scan_peers(t.key, t.needed or b"", cls)
+            except KeyError:
+                continue                    # being re-added
+            for ip, port, reachable, held, sole, _ in t.scan:
+                where = (t.key, ip, port)
+                if self.probing.pop(where, None) is not None:
+                    self.probe_stats[1] += 1
+                if not reachable:
+                    continue                # no port to call it back on
+                h = self.holders.get(where)
+                if held:
+                    if h is None:
+                        h = self.holders[where] = Holder(wall)
+                    h.seen, h.held, h.sole, h.empty, h.calls, h.next_call = wall, held, sole, 0, 0, 0.0
+                elif h is not None and t.needed is not None:
+                    # (a peer's list of pieces arrives just after it connects)
+                    h.empty += 1
+                    if h.empty >= EMPTY_SCANS:
+                        del self.holders[where]
+        self._later(max(PEER_SCAN, 20 * (time.monotonic() - began)), self._scan_peers)
+
+    def _call_peers(self):
+        now, wall = time.monotonic(), time.time()
+        connected = {t.key: {(ip, port) for ip, port, *_ in t.scan} for t in self.torrents.values()}
+        for t in self.torrents.values():
+            # libtorrent gives up on peers after enough failures; these are wanted
+            if self.peers:
+                addresses = set(self.session.peers(t.key))
+                for ip, port in self.peers:
+                    if (ip, port) not in addresses:
+                        self.session.connect_peer(t.key, ip, port)
+        # Peers that had pieces we need: soon after they leave, then less often.
+        self.holders = {where: h for where, h in self._most_valuable()
+                        if where[0] in self.torrents and wall - h.seen < REMEMBER}
+        due = (x for x in self.holders.items() if now >= x[1].next_call
+               and self.torrents[x[0][0]].needed and x[0][1:] not in connected[x[0][0]])
+        for where, h in islice(due, CALLS):
+            self.session.call_peer(*where)
+            h.calls += 1
+            h.next_call = now + min(CALL_ROUND * 2 ** min(h.calls, 10), CALL_GAP)
+        self._probe(now, connected)
+        self._later(CALL_ROUND, self._call_peers)
+
+    def _most_valuable(self):
+        """The peers to remember, those with something no other peer had first."""
+        count = defaultdict(int)
+        for where, h in sorted(self.holders.items(), key=lambda x: (-x[1].sole, -x[1].seen)):
+            count[where[0]] += 1
+            if count[where[0]] <= REMEMBERED:
+                yield where, h
+
+    def _probe(self, now, connected):
+        """Try peers of each torrent in the swarms of the others: whoever shares
+        one version of something often has another."""
+        for where, until in list(self.probing.items()):
+            if now >= until and (where[0] not in self.torrents or self.session.forget_peer(*where)):
+                del self.probing[where]
+        for where, again in list(self.probed.items()):
+            if now >= again:
+                del self.probed[where]
+        # Private torrents keep to their own swarms.
+        public = [t for t in self.torrents.values() if t.meta and not t.meta.private]
+        # the torrents whose peers have the least of what we need first
+        targets = sorted((t for t in public if t.needed), key=lambda t: t.swarm[1] / t.swarm[0])
+        # the peers that have the most first
+        share = {}
+        for t in public:
+            for ip, port, reachable, _, _, part in t.scan:
+                if reachable and (ip, port) not in self.peers:
+                    share[(ip, port)] = max(part, share.get((ip, port), 0))
+        budget, looks = PROBES, LOOKS
+        full = set()                        # torrents without room for more connections
+        for (ip, port), _ in sorted(share.items(), key=lambda x: -x[1]):
+            for t in targets:
+                where = (t.key, ip, port)
+                if (t.key in full or where in self.holders or (ip, port) in connected[t.key]
+                        or now < self.probed.get(where, 0)):
+                    continue
+                tried = self.session.try_peer(*where)
+                if tried is None:
+                    full.add(t.key)
+                    continue
+                self.probed[where] = now + PROBE_AGAIN
+                if tried:
+                    self.probing[where] = now + PROBE_WAIT
+                    self.probe_stats[0] += 1
+                    budget -= 1
+                looks -= 1
+                if not budget or not looks:
+                    return
+
+    def _dht_round(self):
+        """Look for peers more often for torrents whose connected peers lack
+        pieces we need. Trackers are left at their own pace."""
+        for t in self.torrents.values():
+            if not t.meta or (t.swarm and t.swarm[1] < t.swarm[0]):
+                self.session.dht_announce(t.key)
+        self._later(DHT_ROUND, self._dht_round)
+
+    # -- news from libtorrent -------------------------------------------------
 
     def _alerts(self):
         for a in self.session.pop_alerts():
@@ -1368,8 +1512,6 @@ class Engine:
         if extra:
             plan.add(extra)
         self._count_swarms(sources, wants + extra)
-        if self.unhelpful_class is not None:
-            self._limit_uploads()
 
         picks = plan.finish()
         for key, src in sources.items():
@@ -1404,20 +1546,17 @@ class Engine:
                 for a, b in want.asks(src, f):
                     pieces.update(p for p in src.meta.pieces(f, a, b) if not src.have[p])
         for key, src in sources.items():
+            t = self.torrents[key]
             pieces = needed.get(key)
             # (libtorrent keeps no count for a torrent that is complete)
-            known = pieces and len(src.availability) == src.meta.num_pieces
-            self.torrents[key].swarm = (len(pieces), sum(1 for p in pieces if src.availability[p])) \
-                if known else None
-
-    def _limit_uploads(self):
-        """Torrents whose connected peers have nothing we need share one small
-        upload limit: upload is what makes peers give, and these have nothing."""
-        for t in self.torrents.values():
-            unhelpful = bool(t.meta) and not (t.swarm and t.swarm[1])
-            if unhelpful != t.unhelpful:
-                self.session.join_peer_class(t.key, self.unhelpful_class, unhelpful)
-                t.unhelpful = unhelpful
+            if pieces and len(src.availability) == src.meta.num_pieces:
+                t.swarm = (len(pieces), sum(1 for p in pieces if src.availability[p]))
+                mask = bytearray(src.meta.num_pieces)
+                for p in pieces:
+                    mask[p] = 1
+                t.needed = bytes(mask)
+            else:
+                t.swarm = t.needed = None
 
     def _long_shots(self, slots, gaps, sources):
         out = []
@@ -1581,8 +1720,17 @@ class Engine:
                 "asking": sum(1 for p in t.priorities or () if p),
                 "error": st.get("error", ""),
             })
+        connected = known = 0
+        for t in self.torrents.values():
+            if t.needed:
+                connected += sum(1 for _, _, _, held, *_ in t.scan if held)
+                here = {(ip, port) for ip, port, *_ in t.scan}
+                known += sum(1 for k, ip, port in self.holders if k == t.key and (ip, port) not in here)
         return {
             "running": True, "pid": os.getpid(), "time": time.time(),
+            # peers with pieces we need, connected or remembered; tries in other swarms
+            "holders": {"connected": connected, "away": known,
+                        "tried": self.probe_stats[0], "found": self.probe_stats[1]},
             "wanted": sum(s.size for s in wanted),
             "verified": sum(s.ranges.total for s in wanted),
             "files": len(wanted), "files_done": sum(s.final for s in wanted),

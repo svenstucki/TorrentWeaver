@@ -1,0 +1,55 @@
+When there are too many connections, keep the peers that have what the
+application needs. libtorrent only knows what it asks this one torrent for.
+
+--- a/include/libtorrent/aux_/peer_connection.hpp
++++ b/include/libtorrent/aux_/peer_connection.hpp
+@@ -391,6 +391,15 @@
+ 		bool is_seed() const;
+ 		int num_have_pieces() const { return m_num_pieces; }
+ 
++		// Set by the application: 0 for a peer it can do without, 1 for one
++		// that has something it needs, 2 for the only one that has it. Decides
++		// who goes when there are too many connections.
++		void set_worth(int const w) { m_worth = std::uint8_t(w); }
++		int worth() const { return m_worth; }
++
++		// whether it said which pieces it has
++		bool knows_pieces() const { return m_bitfield_received; }
++
+ #ifndef TORRENT_DISABLE_SHARE_MODE
+ 		void set_share_mode(bool);
+ 		bool share_mode() const { return m_share_mode; }
+@@ -1180,6 +1189,8 @@
+ 		// other peers to compare it to.
+ 		bool m_exceeded_limit:1;
+ 
++		std::uint8_t m_worth = 0;
++
+ 		// this is slow-start at the bittorrent layer. It affects how we increase
+ 		// desired queue size (i.e. the number of outstanding requests we keep).
+ 		// While the underlying transport protocol is in slow-start, the number of
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -1979,7 +1979,11 @@
+ 		{
+ 			// disconnecting peers don't count
+ 			if ((*i)->is_disconnecting()) continue;
+-			if (lowest_rank == end() || (*lowest_rank)->peer_rank() > (*i)->peer_rank())
++			// never give up the only peer that has something
++			if ((*i)->worth() > 1) continue;
++			if (lowest_rank == end() || (*lowest_rank)->worth() > (*i)->worth()
++				|| ((*lowest_rank)->worth() == (*i)->worth()
++					&& (*lowest_rank)->peer_rank() > (*i)->peer_rank()))
+ 				lowest_rank = i;
+ 		}
+ 
+@@ -9060,6 +9064,9 @@
+ 		// prefer to disconnect peers that are already disconnecting
+ 		if (lhs->is_disconnecting() != rhs->is_disconnecting())
+ 			return lhs->is_disconnecting();
++
++		if (lhs->worth() != rhs->worth())
++			return lhs->worth() < rhs->worth();
+ 
+ 		// prefer to disconnect peers we're not interested in
+ 		if (lhs->is_interesting() != rhs->is_interesting())

@@ -203,7 +203,7 @@ def cmd_run(args):
                      *(f"{x} KiB/s" if x else "unlimited" for x in speeds),
                      "" if settings["rate_limit_ip_overhead"] else ", without protocol overhead")
     if ours["unhelpful_upload_speed"]:
-        logging.info("torrents whose peers have nothing we need: upload %d KiB/s together",
+        logging.info("peers that have nothing we need: upload %d KiB/s together",
                      ours["unhelpful_upload_speed"])
     allow_open_files()
     stopping = []
@@ -369,6 +369,19 @@ def outlook(snap, live=True):
     return ", ".join(parts) or None
 
 
+def hunt(snap):
+    """Peers that have pieces we need, and what trying peers in other swarms found."""
+    h = snap.get("holders")
+    if not h:
+        return None
+    parts = []
+    if h["connected"] or h["away"]:
+        parts.append(f"peers with needed pieces: {h['connected']} connected, {h['away']} away")
+    if h["tried"]:
+        parts.append(f"{h['found']} of {h['tried']} peers tried in other swarms had the torrent")
+    return "; ".join(parts) or None
+
+
 def summary(snap, live=True):
     """All of it in one line, for logs."""
     return ", ".join(x for x in (progress(snap, live), outlook(snap, live)) if x)
@@ -402,6 +415,8 @@ def render(snap, live=True):
         yield row(t, in_swarm(t), f"{size(t['down']) + '/s':>12}", f"{size(t['up']) + '/s':>12}",
                   f"{size(t.get('downloaded_ever', 0)):>10}", f"{size(t.get('uploaded_ever', 0)):>10}",
                   f"{t['seeds']:>5}", f"{t['peers']:>5}")
+    if live and (line := hunt(snap)):
+        yield line
     if line := outlook(snap, live):
         yield line
 

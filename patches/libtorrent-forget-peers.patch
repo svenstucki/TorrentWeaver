@@ -1,0 +1,42 @@
+Let the application forget a peer it asked to try once, so that libtorrent
+does not keep trying it.
+
+--- a/include/libtorrent/aux_/torrent.hpp
++++ b/include/libtorrent/aux_/torrent.hpp
+@@ -810,6 +810,9 @@
+ 		void set_seed(torrent_peer* p, bool s);
+ 		void set_upload_only(torrent_peer* p, bool s);
+ 		void clear_failcount(torrent_peer* p);
++		// Removes a peer that only the application told us about and that is
++		// not connected, so that we don't keep trying it.
++		void forget_peer(tcp::endpoint const& ep);
+ 		std::pair<aux::peer_list::iterator, aux::peer_list::iterator> find_peers(address const& a);
+ 
+ 		// the number of peers that belong to this torrent
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -12138,6 +12138,24 @@
+ 		need_peer_list();
+ 		m_peer_list->set_failcount(p, 0);
+ 		update_want_peers();
++	}
++
++	void torrent::forget_peer(tcp::endpoint const& ep)
++	{
++		if (!m_peer_list) return;
++		auto const range = m_peer_list->find_peers(ep.address());
++		for (auto i = range.first; i != range.second; ++i)
++		{
++			torrent_peer const* p = *i;
++			if (p->port != ep.port() || p->connection
++				|| p->peer_source() != peer_info::resume_data)
++				continue;
++			torrent_state st = get_peer_list_state();
++			m_peer_list->erase_peer(i, &st);
++			peers_erased(st.erased);
++			update_want_peers();
++			return;
++		}
+ 	}
+ 
+ 	std::pair<peer_list::iterator, peer_list::iterator> torrent::find_peers(address const& a)

@@ -57,6 +57,14 @@ class SwarmCase(unittest.TestCase):
                                       piece_size, version)
         return data, base
 
+    def private(self, data):
+        """The same torrent, marked private: its peers don't hear of each other from us."""
+        assert data.count(b"12:piece lengthi") == data.count(b"6:pieces") == 1
+        at = data.index(b"6:pieces")
+        end = at + 8 + data[at + 8:].index(b":") + 1
+        end += int(data[at + 8:end - 1])
+        return data[:end] + b"7:privatei1e" + data[end:]
+
     def seed(self, torrent, base, lacking=None, settings=None):
         """Start a peer that lacks {path: [(a, b)]}. Returns (session, pieces held)."""
         self.count += 1

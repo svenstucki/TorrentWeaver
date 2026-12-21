@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS files (
     torrent INTEGER NOT NULL, idx INTEGER NOT NULL, slot INTEGER NOT NULL,
     PRIMARY KEY (torrent, idx)
 );
+-- peers that had pieces we need, to call back
+CREATE TABLE IF NOT EXISTS peers (
+    torrent INTEGER NOT NULL, ip TEXT NOT NULL, port INTEGER NOT NULL,
+    seen REAL NOT NULL, held INTEGER NOT NULL, sole INTEGER NOT NULL,
+    PRIMARY KEY (torrent, ip, port)
+);
 CREATE TABLE IF NOT EXISTS pairs (
     at INTEGER, af INTEGER, bt INTEGER, bf INTEGER,
     status TEXT, score REAL, passed INTEGER, failed INTEGER, evidence TEXT, bad TEXT,

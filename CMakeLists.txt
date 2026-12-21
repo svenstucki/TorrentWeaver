@@ -23,7 +23,7 @@ execute_process(COMMAND ${Python_EXECUTABLE} -m pybind11 --cmakedir
   OUTPUT_VARIABLE pybind11_DIR OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 find_package(pybind11 CONFIG REQUIRED)
 
-pybind11_add_module(_native native/bindings.cpp native/shared_disk.cpp native/store.cpp)
+pybind11_add_module(_native native/bindings.cpp native/peers.cpp native/shared_disk.cpp native/store.cpp)
 target_link_libraries(_native PRIVATE torrent-rasterbar)
 target_compile_options(_native PRIVATE -Wall -Wextra)
 set_target_properties(_native PROPERTIES

@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest import mock
 
-from torrentweaver.cli import Screen, cells, fit, outlook, progress, render, report, sources_in, summary
+from torrentweaver.cli import Screen, cells, fit, hunt, outlook, progress, render, report, sources_in, summary
 from torrentweaver.db import Database
 from torrentweaver.engine import STATE_DIR
 from torrentweaver.metainfo import Metainfo
@@ -276,6 +276,20 @@ class Pieces(unittest.TestCase):
         done = self.snap(torrent={"down": 2 * mib}, verified=1000 * mib, files_done=4)
         self.assertEqual(summary(done), "100% of 1000.0 MiB, 4/4 files, down 2.0 MiB/s, up 0 B/s")
         self.assertEqual(len(list(render(done))), 3)
+
+    def test_peers_with_needed_pieces(self):
+        def line(**kw):
+            snap = self.snap(holders={"connected": 0, "away": 0, "tried": 0, "found": 0, **kw})
+            return hunt(snap), list(render(snap)), list(render(snap, live=False))
+        text, live, ended = line(connected=3, away=9)
+        self.assertEqual(text, "peers with needed pieces: 3 connected, 9 away")
+        self.assertIn(text, live)
+        self.assertNotIn(text, ended)
+        self.assertEqual(line(connected=1, tried=40, found=2)[0],
+                         "peers with needed pieces: 1 connected, 0 away; "
+                         "2 of 40 peers tried in other swarms had the torrent")
+        self.assertIsNone(line()[0])
+        self.assertIsNone(hunt(self.snap()))        # written by an older version
 
     def test_swarm_column(self):
         header, line = list(render(self.snap()))[1:]

@@ -1,3 +1,4 @@
+#include "peers.hpp"
 #include "shared_disk.hpp"
 
 #include <pybind11/pybind11.h>
@@ -326,8 +327,7 @@ public:
 		if (m_store) tw::refresh_peers(ses().get_context(), handle(key));
 	}
 
-	// bytes per second for this torrent alone; 0 for none
-	// A limit that several torrents can share. Bytes per second; 0 for none.
+	// A limit that several peers can share. Bytes per second; 0 for none.
 	int create_peer_class(std::string const& name, int const upload, int const download)
 	{
 		auto const c = ses().create_peer_class(name.c_str());
@@ -337,13 +337,6 @@ public:
 		ses().set_peer_class(c, info);
 		return static_cast<int>(static_cast<std::uint32_t>(c));
 	}
-	void join_peer_class(int const key, int const c, bool const join)
-	{
-		lt::peer_class_t const pc{static_cast<std::uint32_t>(c)};
-		if (join) handle(key).add_peer_class(pc);
-		else handle(key).remove_peer_class(pc);
-	}
-
 	std::vector<int> piece_availability(int const key)
 	{
 		std::vector<int> v;
@@ -386,6 +379,47 @@ public:
 		handle(key).connect_peer(lt::tcp::endpoint(
 			lt::make_address(ip), std::uint16_t(port)));
 	}
+
+	// Connect now, even to a peer libtorrent tried before without success.
+	void call_peer(int const key, std::string const& ip, int const port)
+	{
+		tw::call_peer(ses().get_context(), handle(key), lt::tcp::endpoint(
+			lt::make_address(ip), std::uint16_t(port)));
+	}
+
+	// Whether it was tried; None if there is no room for more connections.
+	// False: libtorrent knows it in this swarm already.
+	std::optional<bool> try_peer(int const key, std::string const& ip, int const port)
+	{
+		auto const a = tw::try_peer(ses().get_context(), handle(key), lt::tcp::endpoint(
+			lt::make_address(ip), std::uint16_t(port)));
+		if (a == tw::attempt::no_room) return std::nullopt;
+		return a == tw::attempt::made;
+	}
+
+	bool forget_peer(int const key, std::string const& ip, int const port)
+	{
+		return tw::forget_peer(ses().get_context(), handle(key), lt::tcp::endpoint(
+			lt::make_address(ip), std::uint16_t(port)));
+	}
+
+	// (ip, port, reachable, held, sole, share) per peer;
+	// see tw::scan_peers
+	std::vector<py::tuple> scan_peers(int const key, std::string const& needed, int const cls)
+	{
+		std::vector<tw::peer_summary> v;
+		{
+			auto const h = handle(key);
+			py::gil_scoped_release rel;
+			v = tw::scan_peers(ses().get_context(), h, needed, cls);
+		}
+		std::vector<py::tuple> ret;
+		for (auto const& p : v)
+			ret.push_back(py::make_tuple(p.ip, p.port, p.reachable, p.held, p.sole, p.share));
+		return ret;
+	}
+
+	void dht_announce(int const key) { handle(key).force_dht_announce(); }
 
 	// Addresses of connected peers, to find them again after a re-add.
 	std::vector<std::pair<std::string, int>> peers(int const key)
@@ -629,7 +663,6 @@ PYBIND11_MODULE(_native, m)
 		.def("set_piece_priorities", &session::set_piece_priorities, release_gil())
 		.def("piece_availability", &session::piece_availability, release_gil())
 		.def("create_peer_class", &session::create_peer_class, release_gil(), "name"_a, "upload"_a, "download"_a = 0)
-		.def("join_peer_class", &session::join_peer_class, release_gil(), "key"_a, "peer_class"_a, "join"_a)
 		.def("partial_pieces", &session::partial_pieces, release_gil())
 		.def("info_section", [](session& s, int key) -> py::object {
 				std::optional<std::string> r;
@@ -646,6 +679,11 @@ PYBIND11_MODULE(_native, m)
 			})
 		.def("connect_peer", &session::connect_peer, release_gil())
 		.def("peers", &session::peers, release_gil())
+		.def("call_peer", &session::call_peer, release_gil())
+		.def("try_peer", &session::try_peer, release_gil())
+		.def("forget_peer", &session::forget_peer, release_gil())
+		.def("scan_peers", &session::scan_peers, "key"_a, "needed"_a, "peer_class"_a = -1)
+		.def("dht_announce", &session::dht_announce, release_gil())
 		.def("add_tracker", &session::add_tracker, release_gil())
 		.def("reannounce", &session::reannounce, release_gil())
 		.def("clear_error", &session::clear_error, release_gil())
